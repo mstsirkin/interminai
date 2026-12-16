@@ -749,6 +749,171 @@ class PyteScreen:
         return None
 
 
+class QueryFilter:
+    """Filters capability queries (DA, DSR, ...) from PTY output while a
+    human terminal is attached, so the attached terminal does not answer
+    them in addition to the daemon. Mirrors the Rust query_filter module.
+
+    The Python backends answer only DSR (pyte) and DA1 (custom), so
+    those are the only filtered queries. State persists across chunks:
+    a sequence split across chunks is held back until complete, so a
+    query's bytes are always removed within one returned buffer.
+    """
+
+    GROUND, ESC, CSI, OSC, OSC_ESC, STR, STR_ESC = range(7)
+    MAX_HELD = 1 << 20
+
+    def __init__(self, query_set):
+        # 'xterm' (pyte) or 'custom'
+        self.query_set = query_set
+        self.state = self.GROUND
+        self.start = 0
+        self.esc_offset = 0
+        self.pending = None
+        self.spans = []
+        self.buf = bytearray()
+
+    def _csi_is_query(self, seq):
+        """Is this complete CSI sequence (raw bytes, ESC through final) a
+        query that the backend answers?"""
+        body = seq[2:-1]
+        final = seq[-1:]
+        param_bytes = bytes(b for b in body if 0x30 <= b <= 0x3f)
+        inter_bytes = bytes(b for b in body if 0x20 <= b <= 0x2f)
+        private = any(0x3c <= b <= 0x3f for b in param_bytes)
+        first = param_bytes.split(b';')[0].split(b':')[0]
+        first_val = int(first) if first.isdigit() else 0
+        if inter_bytes or private:
+            return False
+        if final == b'n':
+            return first_val in (5, 6)
+        if self.query_set == 'custom' and final == b'c':
+            return first_val == 0
+        return False
+
+    def _track(self, byte, i):
+        """Track sequence boundaries for one byte; on sequence
+        completion, decide whether it is a filtered query"""
+        if self.state == self.GROUND:
+            if self.pending is not None:
+                self.spans.append(self.pending)
+                self.pending = None
+            if byte == 0x1b:
+                self.start = i
+                self.state = self.ESC
+            return
+
+        if self.state == self.ESC:
+            if byte == 0x5b:  # [
+                self.state = self.CSI
+            elif byte == 0x5d:  # ]
+                self.state = self.OSC
+            elif byte in (0x50, 0x58, 0x5e, 0x5f):  # P X ^ _
+                self.state = self.STR
+            elif 0x20 <= byte <= 0x2f:
+                pass  # intermediate byte
+            elif byte == 0x1b:
+                self.start = i
+            else:
+                self.state = self.GROUND
+            return
+
+        if self.state == self.CSI:
+            if 0x30 <= byte <= 0x3f or 0x20 <= byte <= 0x2f:
+                return  # params, intermediates
+            if byte == 0x1b:
+                self.start = i
+                self.state = self.ESC
+                return
+            # final byte: the sequence is complete
+            seq = bytes(self.buf[self.start:i + 1])
+            if self._csi_is_query(seq):
+                self.pending = (self.start, i)
+            self.state = self.GROUND
+            return
+
+        if self.state == self.OSC:
+            if byte == 0x07:  # BEL terminator
+                self.state = self.GROUND
+            elif byte == 0x1b:
+                # Terminator candidate; also where the next sequence
+                # starts if this ESC aborts the OSC
+                self.esc_offset = i
+                self.state = self.OSC_ESC
+            return
+
+        if self.state == self.OSC_ESC:
+            if byte == 0x5c:  # ST terminator
+                self.state = self.GROUND
+            elif byte != 0x1b:
+                # ESC aborted the OSC: a new sequence starts here
+                self.start = self.esc_offset
+                self.state = self.ESC
+            return
+
+        if self.state == self.STR:
+            if byte == 0x1b:
+                self.esc_offset = i
+                self.state = self.STR_ESC
+            return
+
+        if self.state == self.STR_ESC:
+            if byte == 0x5c:  # ST terminator
+                self.state = self.GROUND
+            elif byte != 0x1b:
+                # ESC aborted the string: a new sequence starts here
+                self.start = self.esc_offset
+                self.state = self.ESC
+            return
+
+    def _remove_spans(self, release):
+        """Return buf[..release] with query spans removed"""
+        out = bytearray()
+        pos = 0
+        for start, end in self.spans:
+            out.extend(self.buf[pos:start])
+            pos = end + 1
+        out.extend(self.buf[pos:release])
+        return bytes(out)
+
+    def feed(self, chunk):
+        """Feed a chunk of PTY output, returning the bytes to forward
+        (the input minus answered queries)"""
+        self.buf.extend(chunk)
+        self.spans = []
+        n = len(self.buf)
+        i = n - len(chunk)
+        while i < n:
+            self._track(self.buf[i], i)
+            i += 1
+
+        # A trailing in-progress sequence stays held until it completes
+        if self.state != self.GROUND:
+            release = self.start
+        else:
+            release = len(self.buf)
+        # Safety valve for unterminated sequences
+        if len(self.buf) - release > self.MAX_HELD:
+            release = len(self.buf)
+            self.state = self.GROUND
+            self.pending = None
+
+        # Finalize a query whose sequence completed within this chunk
+        if self.pending is not None and self.pending[1] < release:
+            self.spans.append(self.pending)
+            self.pending = None
+
+        out = self._remove_spans(release)
+        del self.buf[:release]
+
+        # Offsets of held state shift along with the buffer
+        if self.state != self.GROUND:
+            self.start -= release
+        if self.pending is not None:
+            self.pending = (self.pending[0] - release, self.pending[1] - release)
+        return out
+
+
 class DaemonState:
     """State for the daemon process"""
 
@@ -767,8 +932,11 @@ class DaemonState:
         self.pty_dump = pty_dump
         # TERM of the terminal the session emulates
         self.session_term = session_term or default_session_term(emulator)
+        # Which capability queries the backend answers (for the attach
+        # filter)
+        self.query_set = 'xterm' if (emulator == 'xterm' and PYTE_AVAILABLE) else 'custom'
         # Currently attached human terminal (dict with sock/restore/
-        # keep_size/passthrough keys), guarded by lock
+        # keep_size/passthrough/filter keys), guarded by lock
         self.attachment = None
         self.lock = threading.Lock()
 
@@ -798,10 +966,14 @@ class DaemonState:
                     self.pty_dump.flush()
                 self.screen.process_output(data)
                 # Forward raw output to an attached human terminal.
+                # Queries the daemon answers are filtered out so the
+                # attached terminal does not answer them as well.
                 # The socket is non-blocking: drop output if the client
                 # cannot keep up.
                 att = self.attachment
                 if att is not None:
+                    if att.get('filter') is not None:
+                        data = att['filter'].feed(data)
                     try:
                         att['sock'].send(data)
                     except (OSError, BlockingIOError):
@@ -812,7 +984,7 @@ class DaemonState:
         # Send any pending responses back to the PTY (e.g., cursor position
         # reports). In passthrough mode the attached client's terminal answers
         # queries instead, so drop responses to avoid double answers.
-        passthrough = self.attachment is not None
+        passthrough = self.attachment is not None and self.attachment['passthrough']
         if not passthrough:
             for response in self.screen.pending_responses:
                 try:
@@ -1154,8 +1326,10 @@ def handle_terminal(client_sock, request, state, leftover=b''):
         ignore_term = request.get('ignore_term', False)
         ro = request.get('ro', False)
         keep_size = request.get('keep_size', False)
-        # Filtering is not implemented yet: every attach is passthrough
-        passthrough = True
+        # By default the daemon answers capability queries and filters
+        # them from the forwarded stream; passthrough hands that role to
+        # the attached terminal instead
+        passthrough = request.get('passthrough', False)
         cols = request.get('cols')
         rows = request.get('rows')
 
@@ -1194,7 +1368,8 @@ def handle_terminal(client_sock, request, state, leftover=b''):
             client_sock.sendall((json.dumps(response) + '\n').encode('utf-8'))
             client_sock.setblocking(False)
             state.attachment = {'sock': client_sock, 'restore': restore,
-                                'keep_size': keep_size, 'passthrough': passthrough}
+                                'keep_size': keep_size, 'passthrough': passthrough,
+                                'filter': None if passthrough else QueryFilter(state.query_set)}
             attached_own = True
 
         # Raw pipe input may have arrived together with the request line
@@ -1976,8 +2151,7 @@ def cmd_terminal(args):
             'ro': args.ro,
             'ignore_term': args.ignore_term,
             'keep_size': args.keep_size,
-            # Filtering is not implemented yet: every attach is passthrough
-            'passthrough': True,
+            'passthrough': args.passthrough,
         }
         if not args.no_resize and cols and rows:
             request['cols'] = cols
@@ -2104,6 +2278,8 @@ def main():
                                  help='Skip the client TERM capability check')
     terminal_parser.add_argument('--keep-size', dest='keep_size', action='store_true',
                                  help='Keep the terminal size after detaching (no restore on disconnect)')
+    terminal_parser.add_argument('--passthrough', action='store_true',
+                                 help='Let this terminal answer capability queries (DA, DSR, ...) instead of interminai')
     terminal_parser.set_defaults(func=cmd_terminal)
 
     # Status command

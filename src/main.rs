@@ -7,6 +7,7 @@
 mod terminal;
 mod custom_screen;
 mod alacritty_backend;
+mod query_filter;
 
 use clap::{Parser as ClapParser, Subcommand};
 use anyhow::{Result, Context, bail};
@@ -230,6 +231,11 @@ enum Commands {
         /// Keep the terminal size after detaching (do not restore on disconnect)
         #[arg(long)]
         keep_size: bool,
+
+        /// Let this terminal answer capability queries (DA, DSR, ...)
+        /// instead of interminai
+        #[arg(long)]
+        passthrough: bool,
     },
 }
 
@@ -287,9 +293,12 @@ struct Attachment {
     restore: Option<(u16, u16)>,
     /// Do not restore the size on detach
     keep_size: bool,
-    /// Client terminal answers capability queries (no filtering yet,
-    /// always true in practice)
+    /// Client terminal answers capability queries itself; the daemon
+    /// suppresses its own responses and forwards queries untouched
     passthrough: bool,
+    /// Drops answered capability queries from forwarded output so the
+    /// daemon stays the answerer. None in passthrough mode.
+    filter: Option<query_filter::QueryScanner>,
 }
 
 struct DaemonState {
@@ -305,6 +314,8 @@ struct DaemonState {
     activity: bool,
     /// TERM of the terminal the session emulates
     session_term: String,
+    /// Which capability queries the backend answers (for the attach filter)
+    query_set: query_filter::QuerySet,
     /// Currently attached human terminal, if any
     attachment: Option<Attachment>,
 }
@@ -340,10 +351,17 @@ impl DaemonState {
                     }
                     self.terminal.process_bytes(&buf[..n]);
                     // Forward raw output to an attached human terminal.
+                    // Queries the daemon answers are filtered out so the
+                    // attached terminal does not answer them as well.
                     // The writer is non-blocking; drop output if the
                     // client cannot keep up.
-                    if let Some(ref att) = self.attachment {
-                        let _ = (&att.writer).write(&buf[..n]);
+                    if let Some(ref mut att) = self.attachment {
+                        let data: Vec<u8> = if let Some(ref mut filter) = att.filter {
+                            filter.scan(&buf[..n])
+                        } else {
+                            buf[..n].to_vec()
+                        };
+                        let _ = (&att.writer).write(&data);
                     }
                 }
                 Err(_) => break,
@@ -611,6 +629,10 @@ fn run_daemon(socket_path: String, socket_was_auto_generated: bool, rows: u16, c
                 pty_dump: pty_dump_file,
                 activity: false,
                 session_term,
+                query_set: match emulator {
+                    Emulator::Xterm => query_filter::QuerySet::Xterm,
+                    Emulator::Custom => query_filter::QuerySet::Custom,
+                },
                 attachment: None,
             }));
 
@@ -1144,8 +1166,10 @@ fn handle_terminal(mut stream: UnixStream, data: serde_json::Value, state: Arc<M
     let ignore_term = data.get("ignore_term").and_then(|v| v.as_bool()).unwrap_or(false);
     let ro = data.get("ro").and_then(|v| v.as_bool()).unwrap_or(false);
     let keep_size = data.get("keep_size").and_then(|v| v.as_bool()).unwrap_or(false);
-    // Filtering is not implemented yet: every attach is passthrough
-    let passthrough = true;
+    // By default the daemon answers capability queries and filters
+    // them from the forwarded stream; passthrough hands that role to
+    // the attached terminal instead
+    let passthrough = data.get("passthrough").and_then(|v| v.as_bool()).unwrap_or(false);
     let cols = data.get("cols").and_then(|v| v.as_u64()).map(|c| c as u16);
     let rows = data.get("rows").and_then(|v| v.as_u64()).map(|r| r as u16);
 
@@ -1205,11 +1229,17 @@ fn handle_terminal(mut stream: UnixStream, data: serde_json::Value, state: Arc<M
 
         let writer = stream.try_clone()?;
         writer.set_nonblocking(true)?;
+        let filter = if passthrough {
+            None
+        } else {
+            Some(query_filter::QueryScanner::new(state.query_set))
+        };
         state.attachment = Some(Attachment {
             writer,
             restore,
             keep_size,
             passthrough,
+            filter,
         });
     }
 
@@ -1588,7 +1618,7 @@ impl Drop for TermiosGuard {
 /// Attach a human terminal to a session: after the handshake the
 /// connection is a raw pipe, stdin goes to the PTY, PTY output to stdout.
 /// Without a tty on stdin, runs as a plain pipe relay (no raw mode, no resize).
-fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, keep_size: bool) -> Result<()> {
+fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, keep_size: bool, passthrough: bool) -> Result<()> {
     let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
 
     let mut guard = TermiosGuard { saved: None };
@@ -1615,8 +1645,7 @@ fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, ke
         "ro": ro,
         "ignore_term": ignore_term,
         "keep_size": keep_size,
-        // Filtering is not implemented yet: every attach is passthrough
-        "passthrough": true,
+        "passthrough": passthrough,
     });
     if !no_resize {
         if let (Some(c), Some(r)) = (cols, rows) {
@@ -2090,8 +2119,8 @@ fn main() -> Result<()> {
             println!("Terminal resized to {}x{}", cols, rows);
         }
 
-        Commands::Terminal { socket, ro, no_resize, ignore_term, keep_size } => {
-            if let Err(e) = cmd_terminal(socket, ro, no_resize, ignore_term, keep_size) {
+        Commands::Terminal { socket, ro, no_resize, ignore_term, keep_size, passthrough } => {
+            if let Err(e) = cmd_terminal(socket, ro, no_resize, ignore_term, keep_size, passthrough) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }

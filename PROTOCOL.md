@@ -387,14 +387,18 @@ attached, over their own connections.
 - `ro` (default false): Watch-only. PTY output is forwarded to the
   client, but client input is discarded.
 - `passthrough` (default false): Capability query handling.
-  - With `passthrough`: true, query sequences from the application
-    (DA, DSR, XTGETTCAP, ...) are forwarded to the client and the
-    client's terminal answers them. The daemon does not send its own
-    responses while attached.
   - With `passthrough`: false (the default), the daemon answers
-    queries as usual and does not forward them to the client.
-  - Note: filtering is not yet implemented; current daemons treat
-    every attach as passthrough.
+    queries as usual and does not forward them to the client, so the
+    attached terminal never sees (and never answers) them. The set of
+    filtered queries is exactly what the session's backend answers:
+    the xterm backend filters DA1/DA2, DSR 5/6, DECRQM, text area
+    size (CSI 18t) and OSC color queries; the custom backend filters
+    DA1 and DSR 5/6. The Python xterm (pyte) backend answers only
+    DSR, so it filters only DSR.
+  - With `passthrough`: true, query sequences from the application
+    are forwarded to the client untouched and the client's terminal
+    answers them; the daemon does not send its own responses while
+    attached.
 
 **Response:**
 ```json

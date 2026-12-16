@@ -379,6 +379,69 @@ fn test_terminal_term_check_raw_protocol() {
     assert!(ok);
 }
 
+#[test]
+fn test_terminal_query_filtered_by_default() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let socket_path = temp_dir.path().join("filter.sock");
+    start_session(&socket_path, "cat", &[]);
+
+    // Send a DSR query through the attached client: cat echoes it,
+    // but the echo must be filtered (the daemon answers the query
+    // itself and the response comes back through cat)
+    let mut child = spawn_terminal_client(&socket_path, &[], "xterm-256color");
+    let (stdout, stdin) = client_until_marker(
+        &mut child,
+        b"\x1b[6nmarker\n",
+        "R",
+        Duration::from_secs(10),
+    );
+    drop(stdin);
+    let status = child.wait().expect("client wait failed");
+    assert!(status.success(), "client failed");
+
+    assert!(
+        !stdout.contains("\x1b[6n"),
+        "query reached the attached terminal: {:?}",
+        stdout
+    );
+    assert!(
+        stdout.contains('R'),
+        "DSR response not forwarded to the attached terminal: {:?}",
+        stdout
+    );
+
+    let (ok, _) = run_client(&socket_path, &["stop"]);
+    assert!(ok);
+}
+
+#[test]
+fn test_terminal_query_passthrough() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let socket_path = temp_dir.path().join("pass.sock");
+    start_session(&socket_path, "cat", &[]);
+
+    // With --passthrough the raw query flows to the attached terminal
+    // and the daemon does not answer it
+    let mut child = spawn_terminal_client(&socket_path, &["--passthrough"], "xterm-256color");
+    let (stdout, stdin) = client_until_marker(
+        &mut child,
+        b"\x1b[6nmarker\n",
+        "\x1b[6n",
+        Duration::from_secs(10),
+    );
+    drop(stdin);
+    let status = child.wait().expect("client wait failed");
+    assert!(status.success(), "client failed");
+    assert!(
+        stdout.contains("\x1b[6n"),
+        "query not passed through: {:?}",
+        stdout
+    );
+
+    let (ok, _) = run_client(&socket_path, &["stop"]);
+    assert!(ok);
+}
+
 fn stdin_write_and_close(child: &mut std::process::Child, data: &[u8]) {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(data).unwrap();

@@ -365,8 +365,10 @@ interminai terminal --socket PATH [--ro] [--no-resize] [--ignore-term] [--keep-s
 - While attached, all other interminai commands keep working over their
   own connections.
 - One attachment at a time; a second attach fails with an error.
-- Capability queries (DA, DSR, ...) currently pass through to the human
-  terminal, which answers them.
+- Capability queries (DA, DSR, ...) are answered by interminai and kept
+  away from the human terminal, so the application always sees one
+  consistent terminal. `--passthrough` hands that role to the human
+  terminal instead (it then answers the queries itself).
 
 **When to use:** instead of `input --password`, ask the user to run
 `interminai terminal --socket PATH` in their own terminal and type the
