@@ -29,6 +29,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::fs;
 use std::path::Path;
 use unicode_width::UnicodeWidthChar;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use terminal::TerminalEmulator;
 
@@ -1598,6 +1599,13 @@ mod tests {
     }
 }
 
+/// Set when the terminal is resized (SIGWINCH) during a terminal attach
+static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_winch(_: libc::c_int) {
+    RESIZE_PENDING.store(true, Ordering::SeqCst);
+}
+
 /// Restores the terminal settings on drop, including on early return
 struct TermiosGuard {
     saved: Option<nix::sys::termios::Termios>,
@@ -1633,8 +1641,33 @@ fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, ke
 
         let size = rustix::termios::tcgetwinsize(std::io::stdin())?;
         (Some(size.ws_col), Some(size.ws_row))
+
     } else {
         (None, None)
+    };
+
+    // Follow live resizes: SIGWINCH marks a flag; the stdin loop below
+    // checks it and forwards the new size to the session. The handler
+    // is installed without SA_RESTART so a blocked stdin read returns
+    // EINTR and the loop gets a chance to run.
+    if is_tty {
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle_winch as libc::sighandler_t;
+            sa.sa_flags = 0;
+            libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
+        }
+    }
+    let socket_for_resize = socket.clone();
+    let send_resize = move || {
+        if let Ok(size) = rustix::termios::tcgetwinsize(std::io::stdin()) {
+            let request = serde_json::json!({
+                "type": "RESIZE",
+                "cols": size.ws_col,
+                "rows": size.ws_row
+            });
+            let _ = send_request(&socket_for_resize, request);
+        }
     };
 
     let term = std::env::var("TERM").unwrap_or_default();
@@ -1706,6 +1739,11 @@ fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, ke
     // stdin -> PTY
     let mut buf = [0u8; 4096];
     loop {
+        // A resize may arrive while blocked in read (EINTR) or while
+        // data was streaming; check every iteration
+        if is_tty && RESIZE_PENDING.swap(false, Ordering::SeqCst) {
+            send_resize();
+        }
         match std::io::stdin().read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {

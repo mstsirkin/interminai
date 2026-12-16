@@ -442,6 +442,89 @@ fn test_terminal_query_passthrough() {
     assert!(ok);
 }
 
+/// Poll a session's reported size (from `status`) until it matches or
+/// the timeout passes
+fn wait_for_size(socket_path: &std::path::Path, want: &str, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let (_, text) = run_client(socket_path, &["status"]);
+        if text.contains(&format!("Size: {}", want)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session size did not become {}; last status: {}",
+            want,
+            text
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn test_terminal_follows_resize() {
+    // Nested interminai: session B runs the terminal client attached
+    // to session A, so the client's stdin is B's PTY - a real
+    // terminal. Resizing B sends the client a SIGWINCH, which it must
+    // follow by resizing A.
+    let dir_a = TempDir::new().expect("Failed to create temp dir");
+    let socket_a = dir_a.path().join("a.sock");
+    start_session(&socket_a, "cat", &[]);
+
+    let dir_b = TempDir::new().expect("Failed to create temp dir");
+    let socket_b = dir_b.path().join("b.sock");
+    let socket_a_str = socket_a.to_str().unwrap().to_string();
+    let socket_b_str = socket_b.to_str().unwrap().to_string();
+    let handle = thread::spawn(move || {
+        let output = ProcessCommand::new(interminai_server_bin())
+            .arg("start")
+            .args(emulator_args())
+            .arg("--socket")
+            .arg(&socket_b_str)
+            // B's app is the terminal client, attached to A.
+            // B's size differs from A's default so the attach resize
+            // is observable.
+            .arg("--size")
+            .arg("90x30")
+            .arg("--")
+            .arg(interminai_client_bin())
+            .arg("terminal")
+            .arg("--socket")
+            .arg(&socket_a_str)
+            .output()
+            .expect("Failed to start session B");
+        assert!(
+            output.status.success(),
+            "session B failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    });
+    for _ in 0..100 {
+        if socket_b.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(socket_b.exists(), "Session B socket did not appear");
+
+    // Attach resizes A to B's size
+    wait_for_size(&socket_a, "90x30", Duration::from_secs(15));
+
+    // Resizing B must propagate to A via SIGWINCH
+    let (ok, _) = run_client(&socket_b, &["resize", "--size", "100x40"]);
+    assert!(ok, "resizing session B failed");
+    wait_for_size(&socket_a, "100x40", Duration::from_secs(15));
+
+    // Detaching restores A's original size
+    let (ok, _) = run_client(&socket_b, &["stop"]);
+    assert!(ok);
+    handle.join().expect("session B thread panicked");
+    wait_for_size(&socket_a, "80x24", Duration::from_secs(5));
+
+    let (ok, _) = run_client(&socket_a, &["stop"]);
+    assert!(ok);
+}
+
 fn stdin_write_and_close(child: &mut std::process::Child, data: &[u8]) {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(data).unwrap();

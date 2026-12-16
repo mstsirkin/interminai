@@ -383,7 +383,9 @@ attached, over their own connections.
 - `cols`, `rows`: Optional. If present, the session is resized to this
   size before the pipe starts. The daemon remembers the previous size
   and restores it when the client disconnects, unless `keep_size`
-  (default false) is set.
+  (default false) is set. A client attached to a real terminal also
+  follows live resizes of its terminal, sending RESIZE requests over
+  its own connections.
 - `ro` (default false): Watch-only. PTY output is forwarded to the
   client, but client input is discarded.
 - `passthrough` (default false): Capability query handling.

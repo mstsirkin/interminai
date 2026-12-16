@@ -356,9 +356,10 @@ interminai terminal --socket PATH [--ro] [--no-resize] [--ignore-term] [--keep-s
   session size is restored on disconnect)
 
 **Behavior:**
-- The session is resized to the human terminal's size on attach, and back
-  to the previous size when the human terminal disconnects. The session
-  itself keeps running after detach.
+- The session is resized to the human terminal's size on attach, follows
+  live resizes of that terminal (SIGWINCH), and goes back to the previous
+  size when the human terminal disconnects. The session itself keeps
+  running after detach.
 - The daemon checks that the human terminal's TERM can render the session
   terminal; on mismatch it fails with instructions to set TERM or pass
   `--ignore-term`.

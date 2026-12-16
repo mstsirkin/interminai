@@ -2189,15 +2189,61 @@ def cmd_terminal(args):
         output_thread = threading.Thread(target=pump_output, daemon=True)
         output_thread.start()
 
-        # stdin -> PTY
-        try:
-            while True:
-                chunk = sys.stdin.buffer.read1(4096)
-                if not chunk:
-                    break
-                sock.sendall(chunk)
-        except OSError:
-            pass
+        # stdin -> PTY. With a real terminal, also follow live resizes:
+        # SIGWINCH writes to the wakeup pipe via set_wakeup_fd (Python
+        # retries interrupted syscalls per PEP 475, so a plain blocking
+        # read would never notice); poll both and forward the new size.
+        if is_tty:
+            winch_r, winch_w = os.pipe()
+            os.set_blocking(winch_w, False)
+            signal.set_wakeup_fd(winch_w)
+            signal.signal(signal.SIGWINCH, lambda *_: None)
+
+            def send_resize():
+                try:
+                    cols, rows = os.get_terminal_size(stdin_fd)
+                except (OSError, ValueError):
+                    return
+                request = {'type': 'RESIZE', 'data': {'cols': cols, 'rows': rows}}
+                try:
+                    send_request(args.socket, request)
+                except (OSError, IOError):
+                    pass
+
+            try:
+                poller = select.poll()
+                poller.register(stdin_fd, select.POLLIN | select.POLLHUP)
+                poller.register(winch_r, select.POLLIN)
+                done = False
+                while not done:
+                    for fd, event in poller.poll():
+                        if fd == winch_r:
+                            try:
+                                os.read(winch_r, 4096)
+                            except OSError:
+                                pass
+                            send_resize()
+                        elif event & (select.POLLIN | select.POLLHUP):
+                            chunk = os.read(stdin_fd, 4096)
+                            if not chunk:
+                                done = True
+                                break
+                            sock.sendall(chunk)
+            except OSError:
+                pass
+            finally:
+                signal.set_wakeup_fd(-1)
+                os.close(winch_r)
+                os.close(winch_w)
+        else:
+            try:
+                while True:
+                    chunk = sys.stdin.buffer.read1(4096)
+                    if not chunk:
+                        break
+                    sock.sendall(chunk)
+            except OSError:
+                pass
 
         # Signal the daemon that no more input is coming; it detaches and
         # closes the connection, which ends the output thread
