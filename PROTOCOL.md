@@ -433,6 +433,34 @@ directions, with no framing.
 - The daemon never sends anything on the pipe connection except the
   initial response line and raw PTY output.
 
+### DISCONNECT - Detach the attached terminal
+
+Drops a currently attached terminal from a separate connection. The
+attached client sees EOF and exits; the session keeps running and its
+size is restored exactly as on a normal detach (honoring the
+attachment's `keep_size`). Useful to kick off a terminal that is
+swallowing ^C/^Z in raw mode, or to end an attach from a script.
+
+**Request:**
+```json
+{
+  "type": "DISCONNECT"
+}
+```
+
+**Response:**
+```json
+{
+  "status": "ok",
+  "data": {
+    "was_attached": true
+  }
+}
+```
+
+`was_attached` is false when no terminal was attached; the command
+still succeeds, so scripts need not check first.
+
 ---
 
 ## Error Handling

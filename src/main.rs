@@ -237,6 +237,10 @@ enum Commands {
         /// instead of interminai
         #[arg(long)]
         passthrough: bool,
+
+        /// Disconnect the currently attached terminal
+        #[arg(long)]
+        disconnect: bool,
     },
 }
 
@@ -828,6 +832,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> Resu
         "KILL" => handle_kill(request.data, &state),
         "STOP" => handle_stop(&state),
         "RESIZE" => handle_resize(request.data, &state),
+        "DISCONNECT" => handle_disconnect(&state),
         "DEBUG" => handle_debug(request.data, &state),
         _ => Response::error(format!("Unknown command: {}", request.req_type)),
     };
@@ -1298,6 +1303,36 @@ fn handle_terminal(mut stream: UnixStream, data: serde_json::Value, state: Arc<M
     Ok(())
 }
 
+/// Handle DISCONNECT: drop the currently attached terminal. The
+/// client sees EOF and exits; the session size is restored as on a
+/// normal detach. Works over a separate connection, so it can kick
+/// off a terminal that is swallowing ^C/^Z in raw mode.
+fn handle_disconnect(state: &Arc<Mutex<DaemonState>>) -> Response {
+    let mut state = state.lock().unwrap();
+    match state.attachment.take() {
+        None => Response::ok(serde_json::json!({ "was_attached": false })),
+        Some(att) => {
+            if !att.keep_size {
+                if let Some((rows, cols)) = att.restore {
+                    use rustix::termios::{tcsetwinsize, Winsize as RustixWinsize};
+                    let winsize = RustixWinsize {
+                        ws_row: rows,
+                        ws_col: cols,
+                        ws_xpixel: 0,
+                        ws_ypixel: 0,
+                    };
+                    if tcsetwinsize(&state.master_fd, winsize).is_ok() {
+                        state.terminal.resize(rows as usize, cols as usize);
+                    }
+                }
+            }
+            // Dropping the writer closes the daemon side of the pipe;
+            // the client's output loop sees EOF and the client exits
+            Response::ok(serde_json::json!({ "was_attached": true }))
+        }
+    }
+}
+
 fn handle_debug(data: serde_json::Value, state: &Arc<Mutex<DaemonState>>) -> Response {
     let clear = data.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -1626,7 +1661,26 @@ impl Drop for TermiosGuard {
 /// Attach a human terminal to a session: after the handshake the
 /// connection is a raw pipe, stdin goes to the PTY, PTY output to stdout.
 /// Without a tty on stdin, runs as a plain pipe relay (no raw mode, no resize).
-fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, keep_size: bool, passthrough: bool) -> Result<()> {
+fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, keep_size: bool, passthrough: bool, disconnect: bool) -> Result<()> {
+    // Kick off an already-attached terminal (e.g. one swallowing ^C in
+    // raw mode) instead of attaching a new one
+    if disconnect {
+        let response = send_request(&socket, serde_json::json!({ "type": "DISCONNECT" }))?;
+        if response.status == "error" {
+            eprintln!("Error: {}", response.error.unwrap_or_default());
+            std::process::exit(1);
+        }
+        let was_attached = response.data
+            .and_then(|d| d.get("was_attached").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        if was_attached {
+            println!("Disconnected");
+        } else {
+            println!("No terminal was attached");
+        }
+        return Ok(());
+    }
+
     let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
 
     let mut guard = TermiosGuard { saved: None };
@@ -2157,8 +2211,8 @@ fn main() -> Result<()> {
             println!("Terminal resized to {}x{}", cols, rows);
         }
 
-        Commands::Terminal { socket, ro, no_resize, ignore_term, keep_size, passthrough } => {
-            if let Err(e) = cmd_terminal(socket, ro, no_resize, ignore_term, keep_size, passthrough) {
+        Commands::Terminal { socket, ro, no_resize, ignore_term, keep_size, passthrough, disconnect } => {
+            if let Err(e) = cmd_terminal(socket, ro, no_resize, ignore_term, keep_size, passthrough, disconnect) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }

@@ -525,6 +525,53 @@ fn test_terminal_follows_resize() {
     assert!(ok);
 }
 
+#[test]
+fn test_terminal_disconnect() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let socket_path = temp_dir.path().join("disconnect.sock");
+    start_session(&socket_path, "cat", &[]);
+
+    // Attach over the raw protocol with a resize, keeping the
+    // connection open, so the restore on disconnect is observable
+    let mut stream = UnixStream::connect(&socket_path).expect("Failed to connect");
+    let request = r#"{"type":"TERMINAL","term":"xterm-256color","cols":100,"rows":30}"#;
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(status_ok(&line), "attach failed: {}", line);
+
+    // Disconnect from the outside: the session size is restored and
+    // the attached connection is closed
+    let (ok, text) = run_client(&socket_path, &["terminal", "--disconnect"]);
+    assert!(ok, "disconnect failed: {}", text);
+    assert!(text.contains("Disconnected"), "unexpected output: {}", text);
+    drop(reader);
+    drop(stream);
+    wait_for_size(&socket_path, "80x24", Duration::from_secs(5));
+
+    // A second disconnect reports that nothing was attached
+    let (ok, text) = run_client(&socket_path, &["terminal", "--disconnect"]);
+    assert!(ok, "disconnect failed: {}", text);
+    assert!(text.contains("No terminal was attached"), "unexpected output: {}", text);
+
+    // The session survived; a new attach works
+    let mut child = spawn_terminal_client(&socket_path, &[], "xterm-256color");
+    let (_, stdin) = client_until_marker(
+        &mut child,
+        b"again\n",
+        "again",
+        Duration::from_secs(10),
+    );
+    drop(stdin);
+    let status = child.wait().expect("client wait failed");
+    assert!(status.success(), "re-attach after disconnect failed");
+
+    let (ok, _) = run_client(&socket_path, &["stop"]);
+    assert!(ok);
+}
+
 fn stdin_write_and_close(child: &mut std::process::Child, data: &[u8]) {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(data).unwrap();

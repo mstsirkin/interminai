@@ -376,6 +376,13 @@ interminai terminal --socket PATH [--ro] [--no-resize] [--ignore-term] [--keep-s
 password directly - they see the real prompt from the application. Also
 use it to let the user watch or steer an interactive step.
 
+To end someone's attach from outside (for example when the attached
+terminal is swallowing ^C/^Z in raw mode, or the session needs the
+terminal back), run `interminai terminal --socket PATH --disconnect`.
+It prints "Disconnected" when a terminal was detached, "No terminal was
+attached" otherwise, and is safe to run even when nothing is attached.
+The session keeps running and its size is restored.
+
 ## interminai stop
 
 Stop the daemon and clean up.

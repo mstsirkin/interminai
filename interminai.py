@@ -1270,6 +1270,8 @@ def handle_client(client_sock, state):
             response = handle_kill(request.get('data'), state)
         elif req_type == 'RESIZE':
             response = handle_resize(request.get('data'), state)
+        elif req_type == 'DISCONNECT':
+            response = handle_disconnect(state)
         elif req_type == 'DEBUG':
             response = handle_debug(request.get('data'), state)
         else:
@@ -1294,12 +1296,13 @@ def handle_client(client_sock, state):
 
 
 def detach_terminal(state):
-    """Drop the current attachment; restore the session size unless told not to"""
+    """Drop the current attachment; restore the session size unless told
+    not to. Returns True if a terminal was detached."""
     with state.lock:
         att = state.attachment
         state.attachment = None
     if att is None:
-        return
+        return False
     try:
         att['sock'].close()
     except:
@@ -1313,6 +1316,7 @@ def detach_terminal(state):
                 state.screen.resize(rows, cols)
             except (OSError, IOError):
                 pass
+    return True
 
 
 def handle_terminal(client_sock, request, state, leftover=b''):
@@ -1418,6 +1422,15 @@ def handle_terminal(client_sock, request, state, leftover=b''):
                 client_sock.close()
             except:
                 pass
+
+
+def handle_disconnect(state):
+    """Handle DISCONNECT: drop the currently attached terminal. The
+    client sees EOF and exits; the session size is restored as on a
+    normal detach. Works over a separate connection, so it can kick off
+    a terminal that is swallowing ^C/^Z in raw mode."""
+    was_attached = detach_terminal(state)
+    return {'status': 'ok', 'data': {'was_attached': bool(was_attached)}}
 
 
 def handle_output(request_data, state):
@@ -2124,6 +2137,19 @@ def cmd_debug(args):
 
 def cmd_terminal(args):
     """Terminal command - attach a human terminal to a session"""
+    # Kick off an already-attached terminal (e.g. one swallowing ^C in
+    # raw mode) instead of attaching a new one
+    if args.disconnect:
+        response = send_request(args.socket, {'type': 'DISCONNECT'})
+        if response['status'] == 'error':
+            print(f"Error: {response.get('error', 'Unknown error')}", file=sys.stderr)
+            sys.exit(1)
+        if response['data'].get('was_attached'):
+            print("Disconnected")
+        else:
+            print("No terminal was attached")
+        return
+
     is_tty = sys.stdin.isatty()
     stdin_fd = None
     saved_termios = None
@@ -2326,6 +2352,8 @@ def main():
                                  help='Keep the terminal size after detaching (no restore on disconnect)')
     terminal_parser.add_argument('--passthrough', action='store_true',
                                  help='Let this terminal answer capability queries (DA, DSR, ...) instead of interminai')
+    terminal_parser.add_argument('--disconnect', action='store_true',
+                                 help='Disconnect the currently attached terminal')
     terminal_parser.set_defaults(func=cmd_terminal)
 
     # Status command
