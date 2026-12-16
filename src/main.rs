@@ -80,6 +80,11 @@ enum Commands {
         /// Command to run
         #[arg(required = true, last = true)]
         command: Vec<String>,
+
+        /// TERM value for the session (default depends on emulator:
+        /// xterm-256color for xterm, ansi for custom)
+        #[arg(long)]
+        term: Option<String>,
     },
 
     /// Send input to running session
@@ -203,6 +208,29 @@ enum Commands {
         #[arg(long)]
         clear: bool,
     },
+
+    /// Attach a human terminal to the session
+    Terminal {
+        /// Unix socket path (required)
+        #[arg(long, required = true)]
+        socket: String,
+
+        /// Watch only: do not forward input to the session
+        #[arg(long)]
+        ro: bool,
+
+        /// Do not resize the session to this terminal's size
+        #[arg(long)]
+        no_resize: bool,
+
+        /// Skip the client TERM capability check
+        #[arg(long)]
+        ignore_term: bool,
+
+        /// Keep the terminal size after detaching (do not restore on disconnect)
+        #[arg(long)]
+        keep_size: bool,
+    },
 }
 
 // Protocol messages
@@ -249,6 +277,21 @@ fn create_terminal(rows: usize, cols: usize, emulator: Emulator, scrollback: usi
     }
 }
 
+/// An attached human terminal (see TERMINAL command)
+struct Attachment {
+    /// Write half of the client connection, used by the PTY reader
+    /// thread to forward raw output. Non-blocking: output is dropped
+    /// when the client cannot keep up.
+    writer: UnixStream,
+    /// Session size to restore on detach
+    restore: Option<(u16, u16)>,
+    /// Do not restore the size on detach
+    keep_size: bool,
+    /// Client terminal answers capability queries (no filtering yet,
+    /// always true in practice)
+    passthrough: bool,
+}
+
 struct DaemonState {
     master_fd: OwnedFd,
     child_pid: Pid,
@@ -260,6 +303,10 @@ struct DaemonState {
     pty_dump: Option<std::fs::File>,
     /// Activity flag: set when PTY output is received
     activity: bool,
+    /// TERM of the terminal the session emulates
+    session_term: String,
+    /// Currently attached human terminal, if any
+    attachment: Option<Attachment>,
 }
 
 impl DaemonState {
@@ -292,14 +339,28 @@ impl DaemonState {
                         let _ = dump.write_all(&buf[..n]);
                     }
                     self.terminal.process_bytes(&buf[..n]);
+                    // Forward raw output to an attached human terminal.
+                    // The writer is non-blocking; drop output if the
+                    // client cannot keep up.
+                    if let Some(ref att) = self.attachment {
+                        let _ = (&att.writer).write(&buf[..n]);
+                    }
                 }
                 Err(_) => break,
             }
         }
 
-        // Send any pending responses back to the PTY (e.g., cursor position reports)
-        for response in self.terminal.take_pending_responses() {
-            let _ = nix::unistd::write(self.master_fd.as_raw_fd(), &response);
+        // Send any pending responses back to the PTY (e.g., cursor position reports).
+        // In passthrough mode the attached client's terminal answers
+        // queries instead, so drain without sending to avoid double responses.
+        let passthrough = self.attachment.as_ref()
+            .map(|att| att.passthrough)
+            .unwrap_or(false);
+        let responses = self.terminal.take_pending_responses();
+        if !passthrough {
+            for response in responses {
+                let _ = nix::unistd::write(self.master_fd.as_raw_fd(), &response);
+            }
         }
     }
 
@@ -399,7 +460,7 @@ fn auto_generate_socket_path() -> Result<String> {
     Ok(socket_path)
 }
 
-fn cmd_start(socket: Option<String>, size: String, emulator: Emulator, daemon: bool, pty_dump: Option<String>, scrollback: usize, command: Vec<String>) -> Result<()> {
+fn cmd_start(socket: Option<String>, size: String, emulator: Emulator, daemon: bool, pty_dump: Option<String>, scrollback: usize, term: Option<String>, command: Vec<String>) -> Result<()> {
     let socket_was_auto_generated = socket.is_none();
     let socket_path = match socket {
         Some(path) => path,
@@ -407,6 +468,7 @@ fn cmd_start(socket: Option<String>, size: String, emulator: Emulator, daemon: b
     };
 
     let (cols, rows) = parse_terminal_size(&size)?;
+    let session_term = term.unwrap_or_else(|| default_session_term(emulator).to_string());
 
     if !daemon {
         // Run in foreground (default for now)
@@ -414,7 +476,7 @@ fn cmd_start(socket: Option<String>, size: String, emulator: Emulator, daemon: b
         println!("PID: {}", std::process::id());
         println!("Auto-generated: {}", socket_was_auto_generated);
 
-        return run_daemon(socket_path, socket_was_auto_generated, rows, cols, emulator, pty_dump, scrollback, command);
+        return run_daemon(socket_path, socket_was_auto_generated, rows, cols, emulator, pty_dump, scrollback, session_term, command);
     }
 
     // Double-fork to properly daemonize
@@ -477,7 +539,7 @@ fn cmd_start(socket: Option<String>, size: String, emulator: Emulator, daemon: b
                     }
 
                     // Run daemon
-                    if let Err(e) = run_daemon(socket_path, socket_was_auto_generated, rows, cols, emulator, pty_dump, scrollback, command) {
+                    if let Err(e) = run_daemon(socket_path, socket_was_auto_generated, rows, cols, emulator, pty_dump, scrollback, session_term.clone(), command) {
                         // Daemon errors go to /dev/null in daemon mode, which is fine
                         eprintln!("Daemon error: {}", e);
                         std::process::exit(1);
@@ -496,7 +558,7 @@ fn cmd_start(socket: Option<String>, size: String, emulator: Emulator, daemon: b
     }
 }
 
-fn run_daemon(socket_path: String, socket_was_auto_generated: bool, rows: u16, cols: u16, emulator: Emulator, pty_dump: Option<String>, scrollback: usize, command: Vec<String>) -> Result<()> {
+fn run_daemon(socket_path: String, socket_was_auto_generated: bool, rows: u16, cols: u16, emulator: Emulator, pty_dump: Option<String>, scrollback: usize, session_term: String, command: Vec<String>) -> Result<()> {
     // Create PTY
     let winsize = Winsize {
         ws_row: rows,
@@ -548,6 +610,8 @@ fn run_daemon(socket_path: String, socket_was_auto_generated: bool, rows: u16, c
                 should_shutdown: false,
                 pty_dump: pty_dump_file,
                 activity: false,
+                session_term,
+                attachment: None,
             }));
 
             // Start PTY reader thread - use poll() for efficient event-driven I/O
@@ -667,13 +731,8 @@ fn run_daemon(socket_path: String, socket_was_auto_generated: bool, rows: u16, c
             // Drop slave after dup2 (automatically closes it)
             drop(pty.slave);
 
-            // Set TERM based on the terminal emulator backend
-            // xterm (alacritty) supports full xterm-256color capabilities
-            // custom uses basic ANSI escape sequences
-            match emulator {
-                Emulator::Xterm => std::env::set_var("TERM", "xterm-256color"),
-                Emulator::Custom => std::env::set_var("TERM", "ansi"),
-            }
+            // Set TERM for the session (from --term, or emulator default)
+            std::env::set_var("TERM", &session_term);
 
             // Exec command
             let program = &command[0];
@@ -690,15 +749,32 @@ fn run_daemon(socket_path: String, socket_was_auto_generated: bool, rows: u16, c
 }
 
 fn handle_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
+    // The listener is non-blocking and accepted sockets inherit that
+    // on Linux; blocking reads are what all the handlers expect.
+    stream.set_nonblocking(false)?;
 
-    // Read line, checking for EOF (client disconnected before sending complete request)
-    let bytes_read = reader.read_line(&mut line)?;
-    if bytes_read == 0 {
-        // EOF - client disconnected without sending complete request
-        return Ok(());
+    // Read the request line byte by byte: a TERMINAL connection carries
+    // raw pipe bytes right after the line, and a BufReader could
+    // buffer past the newline and lose them.
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                // EOF - client disconnected without sending complete request
+                return Ok(());
+            }
+            Ok(_) => {
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
+    let line = String::from_utf8_lossy(&line).into_owned();
 
     let request: Request = match serde_json::from_str(&line) {
         Ok(req) => req,
@@ -708,6 +784,18 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> Resu
             return Ok(());
         }
     };
+
+    // TERMINAL holds the connection open as a raw pipe, so it runs in
+    // its own thread and must not block the accept loop.
+    if request.req_type == "TERMINAL" {
+        let state_clone = state.clone();
+        thread::spawn(move || {
+            if let Err(e) = handle_terminal(stream, request.data, state_clone) {
+                eprintln!("Terminal attach error: {}", e);
+            }
+        });
+        return Ok(());
+    }
 
     let response = match request.req_type.as_str() {
         "INPUT" => handle_input(request.data, &state),
@@ -1013,6 +1101,172 @@ fn handle_resize(data: serde_json::Value, state: &Arc<Mutex<DaemonState>>) -> Re
     }))
 }
 
+/// Terminals known to render at least what xterm-256color emits
+const RICHER_TERMS: &[&str] = &[
+    "alacritty", "contour", "foot", "ghostty", "kitty", "wezterm",
+    "xterm-direct", "xterm-truecolor", "tmux-256color", "screen-256color",
+    "st-256color", "rxvt-unicode-256color", "vte-256color", "konsole-256color",
+];
+
+/// Check that a client terminal can render the session terminal's output
+fn term_is_capable(session_term: &str, client_term: &str) -> bool {
+    if client_term.is_empty() || client_term == "dumb" {
+        return false;
+    }
+    if client_term == session_term {
+        return true;
+    }
+    match session_term {
+        "xterm-256color" => {
+            client_term.ends_with("-256color")
+                || client_term.ends_with("-direct")
+                || client_term.ends_with("-truecolor")
+                || RICHER_TERMS.contains(&client_term)
+        }
+        // The ansi (custom) backend emits basic sequences any real terminal renders
+        "ansi" => true,
+        _ => false,
+    }
+}
+
+/// TERM value for a session, depending on the emulator backend
+fn default_session_term(emulator: Emulator) -> &'static str {
+    match emulator {
+        Emulator::Xterm => "xterm-256color",
+        Emulator::Custom => "ansi",
+    }
+}
+
+/// Handle TERMINAL: attach a human terminal as a raw pipe to the PTY.
+/// Runs on its own thread; owns the client connection until disconnect.
+fn handle_terminal(mut stream: UnixStream, data: serde_json::Value, state: Arc<Mutex<DaemonState>>) -> Result<()> {
+    let client_term = data.get("term").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let ignore_term = data.get("ignore_term").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ro = data.get("ro").and_then(|v| v.as_bool()).unwrap_or(false);
+    let keep_size = data.get("keep_size").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Filtering is not implemented yet: every attach is passthrough
+    let passthrough = true;
+    let cols = data.get("cols").and_then(|v| v.as_u64()).map(|c| c as u16);
+    let rows = data.get("rows").and_then(|v| v.as_u64()).map(|r| r as u16);
+
+    // Validate, resize and attach under one lock
+    {
+        let mut state = state.lock().unwrap();
+
+        if state.attachment.is_some() {
+            let response = Response::error("A terminal is already attached".to_string());
+            write_response(&mut stream, &response)?;
+            return Ok(());
+        }
+        if state.exit_code.is_some() {
+            let response = Response::error("Process not running".to_string());
+            write_response(&mut stream, &response)?;
+            return Ok(());
+        }
+        if !ignore_term && !term_is_capable(&state.session_term, &client_term) {
+            let response = Response::error(format!(
+                "terminal TERM={} cannot render session terminal {}; set TERM accordingly or use --ignore-term",
+                if client_term.is_empty() { "(unset)" } else { &client_term },
+                state.session_term
+            ));
+            write_response(&mut stream, &response)?;
+            return Ok(());
+        }
+
+        let mut restore = None;
+
+        if let (Some(cols), Some(rows)) = (cols, rows) {
+            use rustix::termios::{tcsetwinsize, Winsize as RustixWinsize};
+            let (cur_rows, cur_cols) = state.terminal.dimensions();
+            let winsize = RustixWinsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            if tcsetwinsize(&state.master_fd, winsize).is_err() {
+                let response = Response::error("Failed to resize terminal".to_string());
+                write_response(&mut stream, &response)?;
+                return Ok(());
+            }
+            state.terminal.resize(rows as usize, cols as usize);
+            restore = Some((cur_rows as u16, cur_cols as u16));
+        }
+
+        // Respond before creating the writer: try_clone dups the fd, and
+        // file status flags (non-blocking) are shared between the two,
+        // which would make the blocking response write flaky.
+        let (rows, cols) = state.terminal.dimensions();
+        let response = Response::ok(serde_json::json!({
+            "rows": rows,
+            "cols": cols
+        }));
+        write_response(&mut stream, &response)?;
+
+        let writer = stream.try_clone()?;
+        writer.set_nonblocking(true)?;
+        state.attachment = Some(Attachment {
+            writer,
+            restore,
+            keep_size,
+            passthrough,
+        });
+    }
+
+    // Relay client input to the PTY until the client disconnects.
+    // The writer dup shares file status flags with this stream, so it is
+    // non-blocking: poll before each read instead of blocking in read.
+    let poll_fd = rustix::io::dup(&stream)?;
+    let mut buf = [0u8; 4096];
+    loop {
+        use rustix::event::{poll, PollFd, PollFlags};
+        let mut poll_fds = [PollFd::new(&poll_fd, PollFlags::IN | PollFlags::HUP)];
+        if poll(&mut poll_fds, None).is_err() {
+            break;
+        }
+        let revents = poll_fds[0].revents();
+        if revents.intersects(PollFlags::HUP | PollFlags::ERR) {
+            break;
+        }
+        if !revents.contains(PollFlags::IN) {
+            continue;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !ro {
+                    let state = state.lock().unwrap();
+                    let _ = nix::unistd::write(state.master_fd.as_raw_fd(), &buf[..n]);
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+    }
+
+    // Detach: drop the attachment and restore the session size
+    let mut state = state.lock().unwrap();
+    if let Some(att) = state.attachment.take() {
+        if !att.keep_size {
+            if let Some((rows, cols)) = att.restore {
+                use rustix::termios::{tcsetwinsize, Winsize as RustixWinsize};
+                let winsize = RustixWinsize {
+                    ws_row: rows,
+                    ws_col: cols,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                };
+                if tcsetwinsize(&state.master_fd, winsize).is_ok() {
+                    state.terminal.resize(rows as usize, cols as usize);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn handle_debug(data: serde_json::Value, state: &Arc<Mutex<DaemonState>>) -> Response {
     let clear = data.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -1314,6 +1568,136 @@ mod tests {
     }
 }
 
+/// Restores the terminal settings on drop, including on early return
+struct TermiosGuard {
+    saved: Option<nix::sys::termios::Termios>,
+}
+
+impl Drop for TermiosGuard {
+    fn drop(&mut self) {
+        if let Some(saved) = &self.saved {
+            let _ = nix::sys::termios::tcsetattr(
+                &std::io::stdin(),
+                nix::sys::termios::SetArg::TCSAFLUSH,
+                saved,
+            );
+        }
+    }
+}
+
+/// Attach a human terminal to a session: after the handshake the
+/// connection is a raw pipe, stdin goes to the PTY, PTY output to stdout.
+/// Without a tty on stdin, runs as a plain pipe relay (no raw mode, no resize).
+fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, keep_size: bool) -> Result<()> {
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
+
+    let mut guard = TermiosGuard { saved: None };
+    let (cols, rows) = if is_tty {
+        // Raw mode: pass keystrokes through verbatim
+        use nix::sys::termios::{tcgetattr, tcsetattr, cfmakeraw, SetArg};
+        let orig = tcgetattr(&std::io::stdin())?;
+        let mut raw = orig.clone();
+        cfmakeraw(&mut raw);
+        tcsetattr(&std::io::stdin(), SetArg::TCSAFLUSH, &raw)?;
+        guard.saved = Some(orig);
+
+        let size = rustix::termios::tcgetwinsize(std::io::stdin())?;
+        (Some(size.ws_col), Some(size.ws_row))
+    } else {
+        (None, None)
+    };
+
+    let term = std::env::var("TERM").unwrap_or_default();
+
+    let mut request = serde_json::json!({
+        "type": "TERMINAL",
+        "term": term,
+        "ro": ro,
+        "ignore_term": ignore_term,
+        "keep_size": keep_size,
+        // Filtering is not implemented yet: every attach is passthrough
+        "passthrough": true,
+    });
+    if !no_resize {
+        if let (Some(c), Some(r)) = (cols, rows) {
+            request["cols"] = serde_json::json!(c);
+            request["rows"] = serde_json::json!(r);
+        }
+    }
+
+    let mut stream = UnixStream::connect(&socket)
+        .context("Failed to connect to daemon socket")?;
+    let json = serde_json::to_string(&request)?;
+    stream.write_all(json.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+
+    // Read the response line byte by byte; after it the connection is a raw pipe
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) => bail!("Daemon closed the connection"),
+            Ok(_) => {
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(anyhow::Error::new(e).context("Failed to read daemon response")),
+        }
+    }
+    let response: Response = serde_json::from_str(&String::from_utf8_lossy(&line))?;
+    if response.status == "error" {
+        bail!("{}", response.error.unwrap_or_default());
+    }
+
+    // PTY output -> stdout, on a helper thread
+    let out_stream = stream.try_clone()?;
+    let output_thread = thread::spawn(move || {
+        let mut stdout = std::io::stdout();
+        let mut buf = [0u8; 4096];
+        let mut out_stream = out_stream;
+        loop {
+            match out_stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdout.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    let _ = stdout.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+
+    // stdin -> PTY
+    let mut buf = [0u8; 4096];
+    loop {
+        match std::io::stdin().read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    // Signal the daemon that no more input is coming; it detaches and
+    // closes the connection, which ends the output thread
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = output_thread.join();
+    // TermiosGuard restores the terminal on drop
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // Ignore SIGPIPE to prevent panic when piping to commands like `head`
     unsafe {
@@ -1323,8 +1707,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Start { socket, size, emulator, no_daemon, pty_dump, scrollback, command } => {
-            cmd_start(socket, size, emulator, !no_daemon, pty_dump, scrollback, command)?;
+        Commands::Start { socket, size, emulator, no_daemon, pty_dump, scrollback, term, command } => {
+            cmd_start(socket, size, emulator, !no_daemon, pty_dump, scrollback, term, command)?;
         }
         Commands::Input { socket, text, password } => {
             // Priority: --password, --text, stdin
@@ -1706,6 +2090,12 @@ fn main() -> Result<()> {
             println!("Terminal resized to {}x{}", cols, rows);
         }
 
+        Commands::Terminal { socket, ro, no_resize, ignore_term, keep_size } => {
+            if let Err(e) = cmd_terminal(socket, ro, no_resize, ignore_term, keep_size) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
         Commands::Debug { socket, clear } => {
             let request = serde_json::json!({
                 "type": "DEBUG",

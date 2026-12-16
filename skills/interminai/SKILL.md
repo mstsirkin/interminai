@@ -394,3 +394,26 @@ echo "Password required. Please run: interminai input --socket /tmp/interminai-x
 The `--password` flag:
 - Prompts user to type password and press Enter to submit (sent as `\r`)
 - Reads input with echo disabled (password not visible)
+
+## Human Terminal Attach
+
+For password entry, watching the program, or any interaction that should
+be done by a human, tell the user to run `interminai terminal` in their own
+terminal instead - they get the live screen and type directly:
+
+```bash
+./scripts/interminai start -- sudo apt update
+# Output shows: Socket: /tmp/interminai-xxx/socket
+
+sleep 0.5
+echo "Password required. Please run: interminai terminal --socket /tmp/interminai-xxx/socket"
+# The user sees the real sudo prompt and types the password
+
+./scripts/interminai wait --socket /tmp/interminai-xxx/socket
+```
+
+The session resizes to the user's terminal on attach and back on detach.
+Use `--ro` for watch-only, `--ignore-term` if the daemon rejects the
+user's TERM. Only one terminal can be attached at a time; the session
+keeps running after the user disconnects. See the reference for details.
+`input --password` still works and is preferable for scripted use.

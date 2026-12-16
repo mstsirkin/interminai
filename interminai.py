@@ -752,7 +752,7 @@ class PyteScreen:
 class DaemonState:
     """State for the daemon process"""
 
-    def __init__(self, master_fd, child_pid, socket_path, rows, cols, socket_was_auto_generated, emulator='xterm', pty_dump=None, scrollback=10000):
+    def __init__(self, master_fd, child_pid, socket_path, rows, cols, socket_was_auto_generated, emulator='xterm', pty_dump=None, scrollback=10000, session_term=None):
         self.master_fd = master_fd
         self.child_pid = child_pid
         self.socket_path = socket_path
@@ -765,6 +765,12 @@ class DaemonState:
         self.should_shutdown = False
         self.socket_was_auto_generated = socket_was_auto_generated
         self.pty_dump = pty_dump
+        # TERM of the terminal the session emulates
+        self.session_term = session_term or default_session_term(emulator)
+        # Currently attached human terminal (dict with sock/restore/
+        # keep_size/passthrough keys), guarded by lock
+        self.attachment = None
+        self.lock = threading.Lock()
 
     def check_child_status(self):
         """Check if child process has exited"""
@@ -791,15 +797,28 @@ class DaemonState:
                     self.pty_dump.write(data)
                     self.pty_dump.flush()
                 self.screen.process_output(data)
+                # Forward raw output to an attached human terminal.
+                # The socket is non-blocking: drop output if the client
+                # cannot keep up.
+                att = self.attachment
+                if att is not None:
+                    try:
+                        att['sock'].send(data)
+                    except (OSError, BlockingIOError):
+                        pass
         except (OSError, IOError):
             pass
 
-        # Send any pending responses back to the PTY (e.g., cursor position reports)
-        for response in self.screen.pending_responses:
-            try:
-                os.write(self.master_fd, response)
-            except (OSError, IOError):
-                pass
+        # Send any pending responses back to the PTY (e.g., cursor position
+        # reports). In passthrough mode the attached client's terminal answers
+        # queries instead, so drop responses to avoid double answers.
+        passthrough = self.attachment is not None
+        if not passthrough:
+            for response in self.screen.pending_responses:
+                try:
+                    os.write(self.master_fd, response)
+                except (OSError, IOError):
+                    pass
         self.screen.pending_responses.clear()
 
 
@@ -831,12 +850,45 @@ def set_window_size(fd, rows, cols):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
 
 
+# Terminals known to render at least what xterm-256color emits
+RICHER_TERMS = [
+    'alacritty', 'contour', 'foot', 'ghostty', 'kitty', 'wezterm',
+    'xterm-direct', 'xterm-truecolor', 'tmux-256color', 'screen-256color',
+    'st-256color', 'rxvt-unicode-256color', 'vte-256color', 'konsole-256color',
+]
+
+
+def term_is_capable(session_term, client_term):
+    """Check that a client terminal can render the session terminal's output"""
+    if not client_term or client_term == 'dumb':
+        return False
+    if client_term == session_term:
+        return True
+    if session_term == 'xterm-256color':
+        return (client_term.endswith('-256color')
+                or client_term.endswith('-direct')
+                or client_term.endswith('-truecolor')
+                or client_term in RICHER_TERMS)
+    # The ansi (custom) backend emits basic sequences any real terminal renders
+    if session_term == 'ansi':
+        return True
+    return False
+
+
+def default_session_term(emulator):
+    """TERM value for a session, depending on the emulator backend"""
+    if emulator == 'xterm' and PYTE_AVAILABLE:
+        return 'xterm-256color'
+    return 'ansi'
+
+
 def cmd_start(args):
     """Start command - launch a program in a PTY"""
     socket_was_auto_generated = args.socket is None
     socket_path = args.socket if args.socket else auto_generate_socket_path()
 
     cols, rows = parse_terminal_size(args.size)
+    session_term = args.term if args.term else default_session_term(args.emulator)
 
     if args.no_daemon:
         # Run in foreground
@@ -844,7 +896,7 @@ def cmd_start(args):
         print(f"PID: {os.getpid()}")
         print(f"Auto-generated: {socket_was_auto_generated}")
         sys.stdout.flush()
-        run_daemon(socket_path, cols, rows, args.command, socket_was_auto_generated, args.emulator, args.pty_dump, args.scrollback)
+        run_daemon(socket_path, cols, rows, args.command, socket_was_auto_generated, args.emulator, args.pty_dump, args.scrollback, session_term)
     else:
         # Daemonize (double fork)
         pid = os.fork()
@@ -882,10 +934,10 @@ def cmd_start(args):
             os.close(devnull)
 
         # Run daemon
-        run_daemon(socket_path, cols, rows, args.command, socket_was_auto_generated, args.emulator, args.pty_dump, args.scrollback)
+        run_daemon(socket_path, cols, rows, args.command, socket_was_auto_generated, args.emulator, args.pty_dump, args.scrollback, session_term)
 
 
-def run_daemon(socket_path, cols, rows, command, socket_was_auto_generated, emulator='xterm', pty_dump_path=None, scrollback=10000):
+def run_daemon(socket_path, cols, rows, command, socket_was_auto_generated, emulator='xterm', pty_dump_path=None, scrollback=10000, session_term=None):
     """Run the daemon process"""
     # Ignore SIGPIPE in daemon - we handle socket errors via exceptions
     # (main() sets SIGPIPE to SIG_DFL for client commands that pipe to head/less)
@@ -918,13 +970,8 @@ def run_daemon(socket_path, cols, rows, command, socket_was_auto_generated, emul
         if slave_fd > 2:
             os.close(slave_fd)
 
-        # Set TERM based on terminal emulator
-        # xterm (pyte) supports full xterm-256color capabilities
-        # custom uses basic ANSI escape sequences
-        if emulator == 'xterm' and PYTE_AVAILABLE:
-            os.environ['TERM'] = 'xterm-256color'
-        else:
-            os.environ['TERM'] = 'ansi'
+        # Set TERM for the session (from --term, or emulator default)
+        os.environ['TERM'] = session_term or default_session_term(emulator)
 
         # Execute command
         os.execvp(command[0], command)
@@ -939,7 +986,7 @@ def run_daemon(socket_path, cols, rows, command, socket_was_auto_generated, emul
         pty_dump_file = open(pty_dump_path, 'ab')
 
     # Create state
-    state = DaemonState(master_fd, child_pid, socket_path, rows, cols, socket_was_auto_generated, emulator, pty_dump_file, scrollback)
+    state = DaemonState(master_fd, child_pid, socket_path, rows, cols, socket_was_auto_generated, emulator, pty_dump_file, scrollback, session_term)
 
     # Create Unix socket
     if os.path.exists(socket_path):
@@ -1006,22 +1053,35 @@ def run_daemon(socket_path, cols, rows, command, socket_was_auto_generated, emul
 
 def handle_client(client_sock, state):
     """Handle a client connection"""
+    handed_off = False
     try:
-        # Read request (blocking, no timeout)
+        # Read request (blocking, no timeout). Only read up to the
+        # newline: a TERMINAL connection carries raw pipe bytes right
+        # after the line and the relay thread needs the remainder.
         data = b''
-        while True:
+        while b'\n' not in data:
             chunk = client_sock.recv(4096)
             if not chunk:
                 break
             data += chunk
-            if b'\n' in data:
-                break
 
         if not data:
             return
 
-        request = json.loads(data.decode('utf-8').strip())
+        line, _, leftover = data.partition(b'\n')
+        request = json.loads(line.decode('utf-8').strip())
         req_type = request.get('type')
+
+        # TERMINAL holds the connection open as a raw pipe, so it runs
+        # in its own thread and must not block the accept loop.
+        if req_type == 'TERMINAL':
+            handed_off = True
+            thread = threading.Thread(
+                target=handle_terminal,
+                args=(client_sock, request, state, leftover),
+                daemon=True)
+            thread.start()
+            return
 
         # Handle request
         if req_type == 'OUTPUT':
@@ -1054,10 +1114,135 @@ def handle_client(client_sock, state):
         except:
             pass
     finally:
-        try:
-            client_sock.close()
-        except:
-            pass
+        if not handed_off:
+            try:
+                client_sock.close()
+            except:
+                pass
+
+
+def detach_terminal(state):
+    """Drop the current attachment; restore the session size unless told not to"""
+    with state.lock:
+        att = state.attachment
+        state.attachment = None
+    if att is None:
+        return
+    try:
+        att['sock'].close()
+    except:
+        pass
+    if not att['keep_size']:
+        restore = att['restore']
+        if restore is not None:
+            rows, cols = restore
+            try:
+                set_window_size(state.master_fd, rows, cols)
+                state.screen.resize(rows, cols)
+            except (OSError, IOError):
+                pass
+
+
+def handle_terminal(client_sock, request, state, leftover=b''):
+    """Handle TERMINAL: attach a human terminal as a raw pipe to the PTY.
+    Runs on its own thread; owns the client connection until disconnect."""
+    # Detach in finally only if this thread owns the attachment (early
+    # error responses must not detach another client)
+    attached_own = False
+    try:
+        client_term = request.get('term', '')
+        ignore_term = request.get('ignore_term', False)
+        ro = request.get('ro', False)
+        keep_size = request.get('keep_size', False)
+        # Filtering is not implemented yet: every attach is passthrough
+        passthrough = True
+        cols = request.get('cols')
+        rows = request.get('rows')
+
+        with state.lock:
+            if state.attachment is not None:
+                response = {'status': 'error', 'error': 'A terminal is already attached'}
+                client_sock.sendall((json.dumps(response) + '\n').encode('utf-8'))
+                return
+            if state.exit_code is not None:
+                response = {'status': 'error', 'error': 'Process not running'}
+                client_sock.sendall((json.dumps(response) + '\n').encode('utf-8'))
+                return
+            if not ignore_term and not term_is_capable(state.session_term, client_term):
+                shown = client_term if client_term else '(unset)'
+                response = {'status': 'error',
+                            'error': f'terminal TERM={shown} cannot render session terminal '
+                                     f'{state.session_term}; set TERM accordingly or use --ignore-term'}
+                client_sock.sendall((json.dumps(response) + '\n').encode('utf-8'))
+                return
+
+            restore = None
+            if cols and rows:
+                cur_rows, cur_cols = state.screen.rows, state.screen.cols
+                try:
+                    set_window_size(state.master_fd, rows, cols)
+                except (OSError, IOError):
+                    response = {'status': 'error', 'error': 'Failed to resize terminal'}
+                    client_sock.sendall((json.dumps(response) + '\n').encode('utf-8'))
+                    return
+                state.screen.resize(rows, cols)
+                restore = (cur_rows, cur_cols)
+
+            # Respond before flipping the socket to non-blocking (used by
+            # the PTY reader thread for forwarding)
+            response = {'status': 'ok', 'data': {'rows': state.screen.rows, 'cols': state.screen.cols}}
+            client_sock.sendall((json.dumps(response) + '\n').encode('utf-8'))
+            client_sock.setblocking(False)
+            state.attachment = {'sock': client_sock, 'restore': restore,
+                                'keep_size': keep_size, 'passthrough': passthrough}
+            attached_own = True
+
+        # Raw pipe input may have arrived together with the request line
+        if leftover:
+            if not ro:
+                try:
+                    os.write(state.master_fd, leftover)
+                except (OSError, IOError):
+                    pass
+
+        # Relay client input to the PTY until the client disconnects.
+        # The socket is non-blocking (shared with the forwarding side),
+        # so poll before each read.
+        poller = select.poll()
+        poller.register(client_sock.fileno(), select.POLLIN | select.POLLHUP | select.POLLERR)
+        while True:
+            events = poller.poll()
+            if not events:
+                continue
+            event = events[0][1]
+            if event & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                break
+            if not event & select.POLLIN:
+                continue
+            try:
+                data = client_sock.recv(4096)
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            if not ro:
+                try:
+                    os.write(state.master_fd, data)
+                except (OSError, IOError):
+                    pass
+    except (OSError, IOError):
+        pass
+    finally:
+        # Detach: drop the attachment and restore the session size
+        if attached_own:
+            detach_terminal(state)
+        else:
+            try:
+                client_sock.close()
+            except:
+                pass
 
 
 def handle_output(request_data, state):
@@ -1762,6 +1947,96 @@ def cmd_debug(args):
         print(f"Dropped: {dropped}")
 
 
+def cmd_terminal(args):
+    """Terminal command - attach a human terminal to a session"""
+    is_tty = sys.stdin.isatty()
+    stdin_fd = None
+    saved_termios = None
+    cols = rows = None
+
+    if is_tty:
+        # Raw mode: pass keystrokes through verbatim
+        stdin_fd = sys.stdin.fileno()
+        saved_termios = termios.tcgetattr(stdin_fd)
+        raw = termios.tcgetattr(stdin_fd)
+        raw[0] &= ~(termios.IXON | termios.ICRNL | termios.BRKINT
+                    | termios.INPCK | termios.ISTRIP)
+        raw[1] &= ~termios.OPOST
+        raw[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN)
+        termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, raw)
+        try:
+            cols, rows = os.get_terminal_size(stdin_fd)
+        except (OSError, ValueError):
+            cols = rows = None
+
+    try:
+        request = {
+            'type': 'TERMINAL',
+            'term': os.environ.get('TERM', ''),
+            'ro': args.ro,
+            'ignore_term': args.ignore_term,
+            'keep_size': args.keep_size,
+            # Filtering is not implemented yet: every attach is passthrough
+            'passthrough': True,
+        }
+        if not args.no_resize and cols and rows:
+            request['cols'] = cols
+            request['rows'] = rows
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(args.socket)
+        sock.sendall((json.dumps(request) + '\n').encode('utf-8'))
+
+        # Read the response line; after it the connection is a raw pipe
+        data = b''
+        while b'\n' not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                print("Error: daemon closed the connection", file=sys.stderr)
+                sys.exit(1)
+            data += chunk
+        response = json.loads(data.partition(b'\n')[0].decode('utf-8'))
+        if response['status'] == 'error':
+            print(f"Error: {response.get('error', 'Unknown error')}", file=sys.stderr)
+            sys.exit(1)
+
+        # PTY output -> stdout, on a helper thread
+        def pump_output():
+            try:
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+            except OSError:
+                pass
+
+        output_thread = threading.Thread(target=pump_output, daemon=True)
+        output_thread.start()
+
+        # stdin -> PTY
+        try:
+            while True:
+                chunk = sys.stdin.buffer.read1(4096)
+                if not chunk:
+                    break
+                sock.sendall(chunk)
+        except OSError:
+            pass
+
+        # Signal the daemon that no more input is coming; it detaches and
+        # closes the connection, which ends the output thread
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        output_thread.join()
+    finally:
+        if saved_termios is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, saved_termios)
+
+
 def main():
     # Handle SIGPIPE properly - when piped to head/less/etc, exit silently
     # instead of raising BrokenPipeError
@@ -1790,6 +2065,7 @@ def main():
     start_parser.add_argument('--pty-dump', help='Dump raw PTY output to this file (for debugging)')
     start_parser.add_argument('--scrollback', type=int, default=10000,
                               help='Scrollback buffer capacity in lines (default: 10000)')
+    start_parser.add_argument('--term', help='TERM value for the session (default depends on emulator)')
     start_parser.add_argument('command', nargs='+', help='Command to run')
     start_parser.set_defaults(func=cmd_start)
 
@@ -1816,6 +2092,19 @@ def main():
     input_parser.add_argument('--password', action='store_true',
                               help='Read password from terminal with echo disabled')
     input_parser.set_defaults(func=cmd_input)
+
+    # Terminal command
+    terminal_parser = subparsers.add_parser('terminal', help='Attach a human terminal to the session')
+    terminal_parser.add_argument('--socket', required=True, help='Socket path')
+    terminal_parser.add_argument('--ro', action='store_true',
+                                 help='Watch only: do not forward input to the session')
+    terminal_parser.add_argument('--no-resize', dest='no_resize', action='store_true',
+                                 help='Do not resize the session to this terminal\'s size')
+    terminal_parser.add_argument('--ignore-term', dest='ignore_term', action='store_true',
+                                 help='Skip the client TERM capability check')
+    terminal_parser.add_argument('--keep-size', dest='keep_size', action='store_true',
+                                 help='Keep the terminal size after detaching (no restore on disconnect)')
+    terminal_parser.set_defaults(func=cmd_terminal)
 
     # Status command
     status_parser = subparsers.add_parser('status', help='Check process status')

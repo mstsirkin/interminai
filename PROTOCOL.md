@@ -352,6 +352,83 @@ buffer is atomically returned and then cleared.
 
 ---
 
+### TERMINAL - Attach an interactive terminal for a human
+
+Attaches a real terminal to the session. Unlike other commands, the
+connection stays open after the response and becomes a raw bidirectional
+pipe to the PTY: PTY output is forwarded to the client, client input is
+written to the PTY. All other commands keep working while a client is
+attached, over their own connections.
+
+**Request:**
+```json
+{
+  "type": "TERMINAL",
+  "term": "xterm-256color",
+  "cols": 120,
+  "rows": 40,
+  "ro": false,
+  "ignore_term": false,
+  "keep_size": false,
+  "passthrough": true
+}
+```
+
+**Request fields:**
+- `term`: The client terminal's TERM value. The daemon checks it can
+  render the session terminal's output (exact match with the session
+  TERM, or a known equal-or-richer terminal). On mismatch the command
+  fails with an error telling the user to set TERM or pass
+  `ignore_term`. `ignore_term` (default false) skips this check.
+- `cols`, `rows`: Optional. If present, the session is resized to this
+  size before the pipe starts. The daemon remembers the previous size
+  and restores it when the client disconnects, unless `keep_size`
+  (default false) is set.
+- `ro` (default false): Watch-only. PTY output is forwarded to the
+  client, but client input is discarded.
+- `passthrough` (default false): Capability query handling.
+  - With `passthrough`: true, query sequences from the application
+    (DA, DSR, XTGETTCAP, ...) are forwarded to the client and the
+    client's terminal answers them. The daemon does not send its own
+    responses while attached.
+  - With `passthrough`: false (the default), the daemon answers
+    queries as usual and does not forward them to the client.
+  - Note: filtering is not yet implemented; current daemons treat
+    every attach as passthrough.
+
+**Response:**
+```json
+{
+  "status": "ok",
+  "data": {
+    "rows": 40,
+    "cols": 120
+  }
+}
+```
+
+After this line, the connection carries raw PTY bytes in both
+directions, with no framing.
+
+**Errors:**
+- Another client is already attached (one attachment at a time)
+- TERM check failed
+- Process not running
+- Client is not a terminal (no tty and no pipes) - not checked by the
+  daemon; the client is expected to handle non-tty stdio as a pipe
+
+**Notes:**
+- Client disconnect (EOF on the client connection) detaches the
+  session: the attachment is dropped and the previous terminal size is
+  restored (unless `keep_size` was set). The session itself keeps
+  running.
+- While attached, OUTPUT/STATUS/RESIZE etc. still work and reflect the
+  session as the attachment sees it.
+- The daemon never sends anything on the pipe connection except the
+  initial response line and raw PTY output.
+
+---
+
 ## Error Handling
 
 ### Malformed Requests

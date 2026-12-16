@@ -337,6 +337,42 @@ interminai resize --socket /tmp/vim.sock --size 120x40
 
 The child process receives `SIGWINCH` signal and can respond to the resize.
 
+## interminai terminal
+
+Attach a human terminal to the session: the human sees the live program
+output and can type into it directly - ideal for password entry, watching
+what the program is doing, or any interaction the AI should not handle
+itself (secrets, confirmations).
+
+```bash
+interminai terminal --socket PATH [--ro] [--no-resize] [--ignore-term] [--keep-size]
+```
+
+**Options:**
+- `--ro` - Watch only: input from the human terminal is discarded
+- `--no-resize` - Do not resize the session to the human terminal's size
+- `--ignore-term` - Skip the client TERM capability check
+- `--keep-size` - Keep the terminal size after detaching (by default the
+  session size is restored on disconnect)
+
+**Behavior:**
+- The session is resized to the human terminal's size on attach, and back
+  to the previous size when the human terminal disconnects. The session
+  itself keeps running after detach.
+- The daemon checks that the human terminal's TERM can render the session
+  terminal; on mismatch it fails with instructions to set TERM or pass
+  `--ignore-term`.
+- While attached, all other interminai commands keep working over their
+  own connections.
+- One attachment at a time; a second attach fails with an error.
+- Capability queries (DA, DSR, ...) currently pass through to the human
+  terminal, which answers them.
+
+**When to use:** instead of `input --password`, ask the user to run
+`interminai terminal --socket PATH` in their own terminal and type the
+password directly - they see the real prompt from the application. Also
+use it to let the user watch or steer an interactive step.
+
 ## interminai stop
 
 Stop the daemon and clean up.
