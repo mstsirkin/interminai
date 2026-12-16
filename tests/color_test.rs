@@ -373,8 +373,20 @@ fn test_color_no_trailing_spaces() {
         "\\033[31mHello\\033[0m",
     );
 
+    // Wait for the output to arrive: reading the color and no-color
+    // views at slightly different times raced with printf's output
+    let mut no_color_output = daemon.get_output_no_color();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !no_color_output.contains("Hello") && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+        no_color_output = daemon.get_output_no_color();
+    }
+    assert!(
+        no_color_output.contains("Hello"),
+        "output never appeared: {:?}",
+        no_color_output
+    );
     let color_output = daemon.get_output_color();
-    let no_color_output = daemon.get_output_no_color();
 
     for (i, (color_line, plain_line)) in color_output.lines().zip(no_color_output.lines()).enumerate() {
         let stripped = strip_ansi(color_line);

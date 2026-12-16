@@ -395,7 +395,7 @@ class Screen:
 
     def render(self):
         """Render the screen as a string"""
-        return '\n'.join(''.join(row) for row in self.cells)
+        return '\n'.join(''.join(row).rstrip() for row in self.cells)
 
     def scrollback_lines(self):
         """Return number of lines in scrollback history"""
@@ -630,7 +630,7 @@ class PyteScreen:
 
     def render(self):
         """Render the screen as a string"""
-        return '\n'.join(self._screen.display)
+        return '\n'.join(line.rstrip() for line in self._screen.display)
 
     def render_ansi(self):
         """Render the screen with ANSI color codes"""
