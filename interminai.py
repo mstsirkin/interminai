@@ -1062,13 +1062,22 @@ def cmd_start(args):
     cols, rows = parse_terminal_size(args.size)
     session_term = args.term if args.term else default_session_term(args.emulator)
 
+    # Bind before anything is reported or forked: clients connecting
+    # right after start returns would otherwise race with the daemon
+    # binding the socket
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if os.path.exists(socket_path):
+        os.unlink(socket_path)
+    sock.bind(socket_path)
+    sock.listen(5)
+
     if args.no_daemon:
         # Run in foreground
         print(f"Socket: {socket_path}")
         print(f"PID: {os.getpid()}")
         print(f"Auto-generated: {socket_was_auto_generated}")
         sys.stdout.flush()
-        run_daemon(socket_path, cols, rows, args.command, socket_was_auto_generated, args.emulator, args.pty_dump, args.scrollback, session_term)
+        run_daemon(sock, socket_path, cols, rows, args.command, socket_was_auto_generated, args.emulator, args.pty_dump, args.scrollback, session_term)
     else:
         # Daemonize (double fork)
         pid = os.fork()
@@ -1106,10 +1115,10 @@ def cmd_start(args):
             os.close(devnull)
 
         # Run daemon
-        run_daemon(socket_path, cols, rows, args.command, socket_was_auto_generated, args.emulator, args.pty_dump, args.scrollback, session_term)
+        run_daemon(sock, socket_path, cols, rows, args.command, socket_was_auto_generated, args.emulator, args.pty_dump, args.scrollback, session_term)
 
 
-def run_daemon(socket_path, cols, rows, command, socket_was_auto_generated, emulator='xterm', pty_dump_path=None, scrollback=10000, session_term=None):
+def run_daemon(sock, socket_path, cols, rows, command, socket_was_auto_generated, emulator='xterm', pty_dump_path=None, scrollback=10000, session_term=None):
     """Run the daemon process"""
     # Ignore SIGPIPE in daemon - we handle socket errors via exceptions
     # (main() sets SIGPIPE to SIG_DFL for client commands that pipe to head/less)
@@ -1160,13 +1169,7 @@ def run_daemon(socket_path, cols, rows, command, socket_was_auto_generated, emul
     # Create state
     state = DaemonState(master_fd, child_pid, socket_path, rows, cols, socket_was_auto_generated, emulator, pty_dump_file, scrollback, session_term)
 
-    # Create Unix socket
-    if os.path.exists(socket_path):
-        os.unlink(socket_path)
-
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.bind(socket_path)
-    sock.listen(5)
+    # The socket was bound by cmd_start before forking
     sock.setblocking(False)
 
     # Start PTY reader thread - use poll() for efficient event-driven I/O

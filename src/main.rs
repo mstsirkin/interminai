@@ -493,13 +493,19 @@ fn cmd_start(socket: Option<String>, size: String, emulator: Emulator, daemon: b
     let (cols, rows) = parse_terminal_size(&size)?;
     let session_term = term.unwrap_or_else(|| default_session_term(emulator).to_string());
 
+    // Bind before anything is reported or forked: clients connecting
+    // right after start returns would otherwise race with the daemon
+    // binding the socket
+    let _ = fs::remove_file(&socket_path); // Clean up if exists
+    let listener = UnixListener::bind(&socket_path)?;
+
     if !daemon {
         // Run in foreground (default for now)
         println!("Socket: {}", socket_path);
         println!("PID: {}", std::process::id());
         println!("Auto-generated: {}", socket_was_auto_generated);
 
-        return run_daemon(socket_path, socket_was_auto_generated, rows, cols, emulator, pty_dump, scrollback, session_term, command);
+        return run_daemon(listener, socket_path, socket_was_auto_generated, rows, cols, emulator, pty_dump, scrollback, session_term, command);
     }
 
     // Double-fork to properly daemonize
@@ -562,7 +568,7 @@ fn cmd_start(socket: Option<String>, size: String, emulator: Emulator, daemon: b
                     }
 
                     // Run daemon
-                    if let Err(e) = run_daemon(socket_path, socket_was_auto_generated, rows, cols, emulator, pty_dump, scrollback, session_term.clone(), command) {
+                    if let Err(e) = run_daemon(listener, socket_path, socket_was_auto_generated, rows, cols, emulator, pty_dump, scrollback, session_term.clone(), command) {
                         // Daemon errors go to /dev/null in daemon mode, which is fine
                         eprintln!("Daemon error: {}", e);
                         std::process::exit(1);
@@ -581,7 +587,7 @@ fn cmd_start(socket: Option<String>, size: String, emulator: Emulator, daemon: b
     }
 }
 
-fn run_daemon(socket_path: String, socket_was_auto_generated: bool, rows: u16, cols: u16, emulator: Emulator, pty_dump: Option<String>, scrollback: usize, session_term: String, command: Vec<String>) -> Result<()> {
+fn run_daemon(listener: UnixListener, socket_path: String, socket_was_auto_generated: bool, rows: u16, cols: u16, emulator: Emulator, pty_dump: Option<String>, scrollback: usize, session_term: String, command: Vec<String>) -> Result<()> {
     // Create PTY
     let winsize = Winsize {
         ws_row: rows,
@@ -688,11 +694,7 @@ fn run_daemon(socket_path: String, socket_was_auto_generated: bool, rows: u16, c
                 detach_attachment(&mut state);
             });
 
-            // Create socket and listen
-            let _ = fs::remove_file(&socket_path); // Clean up if exists
-            let listener = UnixListener::bind(&socket_path)?;
-
-            // Set socket to non-blocking so we can check shutdown flag
+            // The listener was bound by cmd_start before forking
             listener.set_nonblocking(true)?;
 
             // Accept connections
@@ -1720,7 +1722,7 @@ fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, ke
     if is_tty {
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = handle_winch as libc::sighandler_t;
+            sa.sa_sigaction = handle_winch as *const () as libc::sighandler_t;
             sa.sa_flags = 0;
             libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
         }
