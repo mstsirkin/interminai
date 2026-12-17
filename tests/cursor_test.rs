@@ -149,18 +149,25 @@ fn test_cursor_flag_print() {
     let env = TestEnv::new();
     let daemon = DaemonHandle::spawn_with_socket(&env.socket(), &["bash", "-c", "echo 'Hello World'; sleep 10"]);
 
-    thread::sleep(Duration::from_millis(500));
-
-    // Get output with --cursor print
-    let output = Command::new(interminai_bin())
-        .arg("output")
-        .arg("--socket")
-        .arg(&env.socket())
-        .arg("--cursor")
-        .arg("print")
-        .timeout(Duration::from_secs(2))
-        .output()
-        .expect("Failed to get output");
+    // Wait for the output to be ready: a fixed sleep raced with the
+    // slower Python implementation under parallel test load
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let output = loop {
+        let output = Command::new(interminai_bin())
+            .arg("output")
+            .arg("--socket")
+            .arg(&env.socket())
+            .arg("--cursor")
+            .arg("print")
+            .timeout(Duration::from_secs(2))
+            .output()
+            .expect("Failed to get output");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.contains("Hello World") || std::time::Instant::now() >= deadline {
+            break output;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 

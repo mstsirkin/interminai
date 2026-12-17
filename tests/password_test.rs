@@ -80,6 +80,37 @@ impl Drop for DaemonHandle {
     }
 }
 
+/// Fetch a session's screen; None if the output command fails
+fn fetch_screen(socket: &str) -> Option<String> {
+    let output = Command::new(interminai_client_bin())
+        .args(["output", "--socket", socket])
+        .timeout(Duration::from_secs(3))
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Poll a session's screen until `pred` holds or a deadline passes.
+/// Replaces fixed sleeps: the Python client takes longer than the Rust
+/// one to render the password prompt, and a fixed wait raced with it
+/// under load. Returns the last screen seen (empty if none).
+fn wait_screen(socket: &str, pred: impl Fn(&str) -> bool) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut last = String::new();
+    loop {
+        if let Some(screen) = fetch_screen(socket) {
+            if pred(&screen) {
+                return screen;
+            }
+            last = screen;
+        }
+        if std::time::Instant::now() >= deadline {
+            return last;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 // Inspect the prompt and cursor without entering any password. The target's
 // row is 80 columns, while the user's terminal can have a different width.
 fn assert_password_layout(script: &str, size: &str, rows: &[&str], row: usize, col: usize) {
@@ -91,6 +122,12 @@ fn assert_password_layout(script: &str, size: &str, rows: &[&str], row: usize, c
         &client, "input", "--socket", &daemon.socket_path, "--password",
     ]);
 
+    let expected_cursor = format!("Cursor: row {}, col {}", row, col);
+    // Wait for the prompt to be rendered before asserting on it
+    let prompt_row = rows.iter().rev().find(|r| !r.is_empty()).copied().unwrap_or("");
+    wait_screen(&wrapper.socket_path, |screen| {
+        screen.contains("press Enter") && (prompt_row.is_empty() || screen.contains(prompt_row))
+    });
     let output = Command::new(client)
         .args(["output", "--socket", &wrapper.socket_path, "--cursor", "print", "--no-color"])
         .timeout(Duration::from_secs(3))
@@ -99,7 +136,6 @@ fn assert_password_layout(script: &str, size: &str, rows: &[&str], row: usize, c
     assert!(output.status.success());
     let screen = String::from_utf8_lossy(&output.stdout);
     let mut lines = screen.lines();
-    let expected_cursor = format!("Cursor: row {}, col {}", row, col);
     assert_eq!(lines.next(), Some(expected_cursor.as_str()), "{}", screen);
     assert_eq!(lines.next().map(str::trim_end), Some("Type your secret or password and press Enter."));
     for expected in rows {
@@ -243,34 +279,20 @@ fn test_password_with_interminai_pty() {
     // Start a session with bash that reads a password using read -s
     let daemon = DaemonHandle::spawn_with_socket(&env.socket(), &["bash", "-c",
         "read -s -p 'Password: ' pass; echo; echo \"Got: $pass\""]);
-    thread::sleep(Duration::from_millis(300));
 
     // Check we see the password prompt
-    let output = Command::new(interminai_client_bin())
-        .arg("output")
-        .arg("--socket")
-        .arg(&daemon.socket_path)
-        .output()
-        .expect("Failed to get output");
-
-    let screen = String::from_utf8_lossy(&output.stdout);
+    let screen = wait_screen(&daemon.socket_path, |screen| screen.contains("Password:"));
     assert!(screen.contains("Password:"), "Should show password prompt: {}", screen);
 
     // Start another interminai session to run `input --password` with a real PTY
     let input_cmd = format!("{} input --socket {} --password",
                             interminai_client_bin(), daemon.socket_path);
     let wrapper = DaemonHandle::spawn_with_socket(&env2.socket(), &["bash", "-c", &input_cmd]);
-    thread::sleep(Duration::from_millis(300));
 
     // Check wrapper shows the generic guidance AND the actual application prompt
-    let output = Command::new(interminai_client_bin())
-        .arg("output")
-        .arg("--socket")
-        .arg(&wrapper.socket_path)
-        .output()
-        .expect("Failed to get wrapper output");
-
-    let screen = String::from_utf8_lossy(&output.stdout);
+    let screen = wait_screen(&wrapper.socket_path, |screen| {
+        screen.contains("Type your secret or password") && screen.contains("Password:")
+    });
     assert!(screen.contains("Type your secret or password"),
             "Wrapper should show generic guidance: {}", screen);
     assert!(screen.contains("Password:"),
@@ -286,7 +308,9 @@ fn test_password_with_interminai_pty() {
         .assert()
         .success();
 
-    thread::sleep(Duration::from_millis(500));
+    // Wait for the original session to receive the password, so the
+    // no-echo check below sees the settled state
+    let _ = wait_screen(&daemon.socket_path, |screen| screen.contains("Got: secret123"));
 
     // Verify that the password was NOT echoed on the wrapper screen
     let output = Command::new(interminai_client_bin())
