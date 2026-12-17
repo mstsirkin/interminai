@@ -360,6 +360,9 @@ interminai terminal --socket PATH [--ro] [--no-resize] [--ignore-term] [--keep-s
   live resizes of that terminal (SIGWINCH), and goes back to the previous
   size when the human terminal disconnects. The session itself keeps
   running after detach.
+- When the session's process exits, the attached terminal exits with it.
+- Attaching after the process exited shows the final screen and exits,
+  like `output` would.
 - The daemon checks that the human terminal's TERM can render the session
   terminal; on mismatch it fails with instructions to set TERM or pass
   `--ignore-term`.

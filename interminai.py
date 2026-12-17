@@ -1195,6 +1195,10 @@ def run_daemon(socket_path, cols, rows, command, socket_was_auto_generated, emul
             if state.exit_code is not None:
                 break
 
+        # Process exited: drop any attached terminal so the human's
+        # client exits instead of staring at a dead session
+        detach_terminal(state)
+
     reader_thread = threading.Thread(target=pty_reader, daemon=True)
     reader_thread.start()
 
@@ -1303,6 +1307,12 @@ def detach_terminal(state):
         state.attachment = None
     if att is None:
         return False
+    # Shut the connection down so both sides notice: the relay thread's
+    # poll sees HUP and lets go, and the client sees EOF and exits
+    try:
+        att['sock'].shutdown(socket.SHUT_RDWR)
+    except:
+        pass
     try:
         att['sock'].close()
     except:
@@ -1343,8 +1353,16 @@ def handle_terminal(client_sock, request, state, leftover=b''):
                 client_sock.sendall((json.dumps(response) + '\n').encode('utf-8'))
                 return
             if state.exit_code is not None:
-                response = {'status': 'error', 'error': 'Process not running'}
+                # Process already exited: act like output - send the
+                # final screen and close, so the client shows it and
+                # exits. No TERM check: nothing interactive is going on.
+                # Drain first: exit status can be noticed before the
+                # final output has been read from the PTY.
+                state.read_pty_output()
+                response = {'status': 'ok',
+                            'data': {'rows': state.screen.rows, 'cols': state.screen.cols}}
                 client_sock.sendall((json.dumps(response) + '\n').encode('utf-8'))
+                client_sock.sendall(state.screen.render_ansi().encode('utf-8'))
                 return
             if not ignore_term and not term_is_capable(state.session_term, client_term):
                 shown = client_term if client_term else '(unset)'
@@ -2151,7 +2169,7 @@ def cmd_terminal(args):
         return
 
     is_tty = sys.stdin.isatty()
-    stdin_fd = None
+    stdin_fd = sys.stdin.fileno()
     saved_termios = None
     cols = rows = None
 
@@ -2187,7 +2205,9 @@ def cmd_terminal(args):
         sock.connect(args.socket)
         sock.sendall((json.dumps(request) + '\n').encode('utf-8'))
 
-        # Read the response line; after it the connection is a raw pipe
+        # Read the response line; after it the connection is a raw pipe.
+        # Raw pipe bytes may arrive in the same chunk as the response
+        # line, so keep the remainder and pass it to the relay loop.
         data = b''
         while b'\n' not in data:
             chunk = sock.recv(4096)
@@ -2195,30 +2215,24 @@ def cmd_terminal(args):
                 print("Error: daemon closed the connection", file=sys.stderr)
                 sys.exit(1)
             data += chunk
-        response = json.loads(data.partition(b'\n')[0].decode('utf-8'))
+        line, _, leftover = data.partition(b'\n')
+        response = json.loads(line.decode('utf-8'))
         if response['status'] == 'error':
             print(f"Error: {response.get('error', 'Unknown error')}", file=sys.stderr)
             sys.exit(1)
+        if leftover:
+            sys.stdout.buffer.write(leftover)
+            sys.stdout.buffer.flush()
 
-        # PTY output -> stdout, on a helper thread
-        def pump_output():
-            try:
-                while True:
-                    chunk = sock.recv(4096)
-                    if not chunk:
-                        break
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.buffer.flush()
-            except OSError:
-                pass
-
-        output_thread = threading.Thread(target=pump_output, daemon=True)
-        output_thread.start()
-
-        # stdin -> PTY. With a real terminal, also follow live resizes:
-        # SIGWINCH writes to the wakeup pipe via set_wakeup_fd (Python
-        # retries interrupted syscalls per PEP 475, so a plain blocking
-        # read would never notice); poll both and forward the new size.
+        # Single relay loop, polling both directions so the client exits
+        # no matter which side closes first: stdin EOF ends the input
+        # half (and the daemon then detaches and closes the connection),
+        # while the daemon closing - the process exited, or a DISCONNECT
+        # - ends the client right away. With a real terminal, live
+        # resizes are followed too: SIGWINCH writes to the wakeup pipe
+        # via set_wakeup_fd (Python retries interrupted syscalls per
+        # PEP 475, so a plain blocking read would never notice).
+        winch_r = winch_w = None
         if is_tty:
             winch_r, winch_w = os.pipe()
             os.set_blocking(winch_w, False)
@@ -2236,48 +2250,56 @@ def cmd_terminal(args):
                 except (OSError, IOError):
                     pass
 
-            try:
-                poller = select.poll()
-                poller.register(stdin_fd, select.POLLIN | select.POLLHUP)
-                poller.register(winch_r, select.POLLIN)
-                done = False
-                while not done:
-                    for fd, event in poller.poll():
-                        if fd == winch_r:
+        stdin_open = True
+        done = False
+        poller = select.poll()
+        poller.register(sock.fileno(), select.POLLIN | select.POLLHUP | select.POLLERR)
+        # POLLHUP alone (no POLLIN) also means EOF on stdin, so the
+        # closed-pipe state does not spin the loop
+        poller.register(stdin_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        if is_tty:
+            poller.register(winch_r, select.POLLIN)
+        sock_fileno = sock.fileno()
+        try:
+            while not done:
+                for fd, event in poller.poll():
+                    if is_tty and fd == winch_r:
+                        try:
+                            os.read(winch_r, 4096)
+                        except OSError:
+                            pass
+                        send_resize()
+                    elif fd == sock_fileno:
+                        if event & (select.POLLHUP | select.POLLERR) and not event & select.POLLIN:
+                            done = True
+                            break
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            done = True
+                            break
+                        sys.stdout.buffer.write(chunk)
+                        sys.stdout.buffer.flush()
+                    elif stdin_open:
+                        chunk = os.read(stdin_fd, 4096)
+                        if not chunk:
+                            # No more input: stop polling stdin (it would
+                            # spin on POLLHUP) and tell the daemon, which
+                            # detaches and closes the connection
+                            stdin_open = False
+                            poller.unregister(stdin_fd)
                             try:
-                                os.read(winch_r, 4096)
+                                sock.shutdown(socket.SHUT_WR)
                             except OSError:
                                 pass
-                            send_resize()
-                        elif event & (select.POLLIN | select.POLLHUP):
-                            chunk = os.read(stdin_fd, 4096)
-                            if not chunk:
-                                done = True
-                                break
+                        else:
                             sock.sendall(chunk)
-            except OSError:
-                pass
-            finally:
+        except OSError:
+            pass
+        finally:
+            if is_tty:
                 signal.set_wakeup_fd(-1)
                 os.close(winch_r)
                 os.close(winch_w)
-        else:
-            try:
-                while True:
-                    chunk = sys.stdin.buffer.read1(4096)
-                    if not chunk:
-                        break
-                    sock.sendall(chunk)
-            except OSError:
-                pass
-
-        # Signal the daemon that no more input is coming; it detaches and
-        # closes the connection, which ends the output thread
-        try:
-            sock.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-        output_thread.join()
     finally:
         if saved_termios is not None:
             termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, saved_termios)

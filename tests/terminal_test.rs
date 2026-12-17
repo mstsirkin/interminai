@@ -572,6 +572,95 @@ fn test_terminal_disconnect() {
     assert!(ok);
 }
 
+#[test]
+fn test_terminal_exits_with_process() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let socket_path = temp_dir.path().join("exits.sock");
+    start_session(&socket_path, "sleep 1; echo finished", &[]);
+
+    // Attach with stdin held open: when the session's process exits,
+    // the client must exit on its own instead of hanging
+    let mut child = spawn_terminal_client(&socket_path, &[], "xterm-256color");
+    let (stdout, _stdin) = client_until_marker(
+        &mut child,
+        b"",
+        "finished",
+        Duration::from_secs(15),
+    );
+    assert!(stdout.contains("finished"), "no output: {:?}", stdout);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait().expect("try_wait failed") {
+            Some(status) => {
+                assert!(status.success(), "client failed");
+                break;
+            }
+            None => {}
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "client did not exit after the process exited"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // The session is dead too
+    let (_, text) = run_client(&socket_path, &["status"]);
+    assert!(text.contains("Exit code:"), "session still running: {}", text);
+
+    let (ok, _) = run_client(&socket_path, &["stop"]);
+    assert!(ok);
+}
+
+#[test]
+fn test_terminal_after_exit_acts_like_output() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let socket_path = temp_dir.path().join("after.sock");
+    start_session(&socket_path, "echo done", &[]);
+
+    // Wait for the session's process to exit
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (_, text) = run_client(&socket_path, &["status"]);
+        if text.contains("Exit code:") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session never exited: {}",
+            text
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // Attaching after the exit shows the final screen and exits,
+    // like the output command
+    let output = ProcessCommand::new(interminai_client_bin())
+        .arg("terminal")
+        .arg("--socket")
+        .arg(socket_path.to_str().unwrap())
+        .env("TERM", "dumb") // no TERM check on an exited session
+        .stdin(Stdio::null())
+        .output()
+        .expect("client failed to run");
+    assert!(
+        output.status.success(),
+        "client failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("done"),
+        "final screen not shown: stdout={:?} stderr={:?}",
+        stdout,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (ok, _) = run_client(&socket_path, &["stop"]);
+    assert!(ok);
+}
+
 fn stdin_write_and_close(child: &mut std::process::Child, data: &[u8]) {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(data).unwrap();

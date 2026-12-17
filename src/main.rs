@@ -681,6 +681,11 @@ fn run_daemon(socket_path: String, socket_was_auto_generated: bool, rows: u16, c
                         break;
                     }
                 }
+
+                // Process exited: drop any attached terminal so the
+                // human's client exits instead of staring at a dead session
+                let mut state = state_clone.lock().unwrap();
+                detach_attachment(&mut state);
             });
 
             // Create socket and listen
@@ -1189,8 +1194,21 @@ fn handle_terminal(mut stream: UnixStream, data: serde_json::Value, state: Arc<M
             return Ok(());
         }
         if state.exit_code.is_some() {
-            let response = Response::error("Process not running".to_string());
+            // Process already exited: act like output - send the final
+            // screen and close, so the client shows it and exits.
+            // No TERM check: nothing interactive is going on.
+            // Drain first: exit status can be noticed before the final
+            // output has been read from the PTY.
+            state.read_pty_output();
+            let (rows, cols) = state.terminal.dimensions();
+            let response = Response::ok(serde_json::json!({
+                "rows": rows,
+                "cols": cols
+            }));
             write_response(&mut stream, &response)?;
+            let screen = state.terminal.get_screen_content_ansi();
+            stream.write_all(screen.as_bytes())?;
+            let _ = stream.flush();
             return Ok(());
         }
         if !ignore_term && !term_is_capable(&state.session_term, &client_term) {
@@ -1283,34 +1301,16 @@ fn handle_terminal(mut stream: UnixStream, data: serde_json::Value, state: Arc<M
 
     // Detach: drop the attachment and restore the session size
     let mut state = state.lock().unwrap();
-    if let Some(att) = state.attachment.take() {
-        if !att.keep_size {
-            if let Some((rows, cols)) = att.restore {
-                use rustix::termios::{tcsetwinsize, Winsize as RustixWinsize};
-                let winsize = RustixWinsize {
-                    ws_row: rows,
-                    ws_col: cols,
-                    ws_xpixel: 0,
-                    ws_ypixel: 0,
-                };
-                if tcsetwinsize(&state.master_fd, winsize).is_ok() {
-                    state.terminal.resize(rows as usize, cols as usize);
-                }
-            }
-        }
-    }
+    detach_attachment(&mut state);
 
     Ok(())
 }
 
-/// Handle DISCONNECT: drop the currently attached terminal. The
-/// client sees EOF and exits; the session size is restored as on a
-/// normal detach. Works over a separate connection, so it can kick
-/// off a terminal that is swallowing ^C/^Z in raw mode.
-fn handle_disconnect(state: &Arc<Mutex<DaemonState>>) -> Response {
-    let mut state = state.lock().unwrap();
+/// Drop the attached terminal and restore the session size.
+/// Returns whether a terminal was detached.
+fn detach_attachment(state: &mut DaemonState) -> bool {
     match state.attachment.take() {
-        None => Response::ok(serde_json::json!({ "was_attached": false })),
+        None => false,
         Some(att) => {
             if !att.keep_size {
                 if let Some((rows, cols)) = att.restore {
@@ -1326,11 +1326,24 @@ fn handle_disconnect(state: &Arc<Mutex<DaemonState>>) -> Response {
                     }
                 }
             }
-            // Dropping the writer closes the daemon side of the pipe;
-            // the client's output loop sees EOF and the client exits
-            Response::ok(serde_json::json!({ "was_attached": true }))
+            // Shut down the connection so both sides notice: the relay
+            // thread's poll sees HUP and lets go of its fd, and the
+            // client sees EOF and exits. Merely dropping this dup would
+            // leave the connection open through the relay thread's fd.
+            let _ = att.writer.shutdown(std::net::Shutdown::Both);
+            true
         }
     }
+}
+
+/// Handle DISCONNECT: drop the currently attached terminal. The
+/// client sees EOF and exits; the session size is restored as on a
+/// normal detach. Works over a separate connection, so it can kick
+/// off a terminal that is swallowing ^C/^Z in raw mode.
+fn handle_disconnect(state: &Arc<Mutex<DaemonState>>) -> Response {
+    let mut state = state.lock().unwrap();
+    let was_attached = detach_attachment(&mut state);
+    Response::ok(serde_json::json!({ "was_attached": was_attached }))
 }
 
 fn handle_debug(data: serde_json::Value, state: &Arc<Mutex<DaemonState>>) -> Response {
@@ -1769,52 +1782,95 @@ fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, ke
         bail!("{}", response.error.unwrap_or_default());
     }
 
-    // PTY output -> stdout, on a helper thread
-    let out_stream = stream.try_clone()?;
-    let output_thread = thread::spawn(move || {
-        let mut stdout = std::io::stdout();
-        let mut buf = [0u8; 4096];
-        let mut out_stream = out_stream;
-        loop {
-            match out_stream.read(&mut buf) {
+    // Single relay loop, polling both directions so the client exits
+    // no matter which side closes first: stdin EOF ends the input half
+    // (and the daemon then detaches and closes the connection), while
+    // the daemon closing - the process exited, or a DISCONNECT - ends
+    // the client right away.
+    use rustix::event::{poll, PollFd, PollFlags};
+    let stdin_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(libc::STDIN_FILENO) };
+    // A dup of the socket fd for polling, so the borrows do not overlap
+    // the read/write calls on the stream itself
+    let poll_fd = rustix::io::dup(&stream)?;
+    let mut stdin_open = true;
+    let mut buf_in = [0u8; 4096];
+    let mut buf_out = [0u8; 4096];
+    loop {
+        // A resize may arrive while poll was interrupted (EINTR) or
+        // while data was streaming; check every iteration
+        if is_tty && RESIZE_PENDING.swap(false, Ordering::SeqCst) {
+            send_resize();
+        }
+
+        // stdin is only polled while open: a pipe whose writer closed
+        // reports POLLHUP unconditionally, even with no events
+        // requested, which would busy-loop
+        let mut fds = Vec::with_capacity(2);
+        if stdin_open {
+            fds.push(PollFd::new(&stdin_fd, PollFlags::IN));
+        }
+        fds.push(PollFd::new(&poll_fd, PollFlags::IN | PollFlags::HUP));
+        match poll(&mut fds, None) {
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+            Ok(_) => {}
+        }
+        let sock_idx = fds.len() - 1;
+
+        // stdin -> PTY. POLLHUP alone (no POLLIN) also means EOF: the
+        // kernel can report a closed pipe that way.
+        if stdin_open {
+            let stdin_revents = fds[0].revents();
+            if stdin_revents.intersects(PollFlags::HUP | PollFlags::ERR)
+                && !stdin_revents.contains(PollFlags::IN)
+            {
+                stdin_open = false;
+                // No more input: tell the daemon, which detaches and
+                // closes the connection
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            } else if stdin_revents.contains(PollFlags::IN) {
+                match std::io::stdin().read(&mut buf_in) {
+                    Ok(0) => {
+                        stdin_open = false;
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                    Ok(n) => {
+                        if stream.write_all(&buf_in[..n]).is_err() {
+                            break;
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        stdin_open = false;
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                }
+            }
+        }
+
+        // PTY output -> stdout
+        let revents = fds[sock_idx].revents();
+        if revents.intersects(PollFlags::HUP | PollFlags::ERR) && !revents.contains(PollFlags::IN) {
+            break;
+        }
+        if revents.contains(PollFlags::IN) {
+            match stream.read(&mut buf_out) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if stdout.write_all(&buf[..n]).is_err() {
+                    let mut stdout = std::io::stdout();
+                    if stdout.write_all(&buf_out[..n]).is_err() {
                         break;
                     }
                     let _ = stdout.flush();
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => break,
             }
         }
-    });
-
-    // stdin -> PTY
-    let mut buf = [0u8; 4096];
-    loop {
-        // A resize may arrive while blocked in read (EINTR) or while
-        // data was streaming; check every iteration
-        if is_tty && RESIZE_PENDING.swap(false, Ordering::SeqCst) {
-            send_resize();
-        }
-        match std::io::stdin().read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if stream.write_all(&buf[..n]).is_err() {
-                    break;
-                }
-                let _ = stream.flush();
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
     }
 
-    // Signal the daemon that no more input is coming; it detaches and
-    // closes the connection, which ends the output thread
-    let _ = stream.shutdown(std::net::Shutdown::Write);
-    let _ = output_thread.join();
     // TermiosGuard restores the terminal on drop
     Ok(())
 }

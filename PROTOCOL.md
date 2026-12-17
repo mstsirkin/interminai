@@ -418,8 +418,7 @@ directions, with no framing.
 
 **Errors:**
 - Another client is already attached (one attachment at a time)
-- TERM check failed
-- Process not running
+- TERM check failed (not applied once the process exited)
 - Client is not a terminal (no tty and no pipes) - not checked by the
   daemon; the client is expected to handle non-tty stdio as a pipe
 
@@ -428,6 +427,13 @@ directions, with no framing.
   session: the attachment is dropped and the previous terminal size is
   restored (unless `keep_size` was set). The session itself keeps
   running.
+- When the session's process exits, the daemon drops the attachment:
+  the client sees EOF and exits, so the human terminal does not hang
+  on a dead session.
+- Attaching after the process exited does not error: the daemon sends
+  the final screen (as with `format`: "ansi") right after the response
+  line and closes the connection, so the client acts like `output` and
+  exits. No TERM check applies.
 - While attached, OUTPUT/STATUS/RESIZE etc. still work and reflect the
   session as the attachment sees it.
 - The daemon never sends anything on the pipe connection except the
