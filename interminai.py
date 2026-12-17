@@ -2292,7 +2292,14 @@ def cmd_terminal(args):
                             except OSError:
                                 pass
                         else:
-                            sock.sendall(chunk)
+                            try:
+                                sock.sendall(chunk)
+                            except OSError:
+                                # The daemon closed its side (e.g. the
+                                # process exited): stop forwarding input
+                                # but keep draining any remaining output
+                                stdin_open = False
+                                poller.unregister(stdin_fd)
         except OSError:
             pass
         finally:

@@ -1836,7 +1836,10 @@ fn cmd_terminal(socket: String, ro: bool, no_resize: bool, ignore_term: bool, ke
                     }
                     Ok(n) => {
                         if stream.write_all(&buf_in[..n]).is_err() {
-                            break;
+                            // The daemon closed its side (e.g. the
+                            // process exited): stop forwarding input but
+                            // keep draining any remaining output
+                            stdin_open = false;
                         }
                         let _ = stream.flush();
                     }
